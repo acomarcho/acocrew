@@ -54,7 +54,7 @@ import {
   temporaryPassword,
 } from './auth.ts';
 import { CHECK_MS, nextRun, readSchedule, shown, type Stored } from './automations.ts';
-import { createCodexTurn, type CodexConfig, type CodexTurn } from './codex.ts';
+import { CODEX_DEFAULT_MODEL, type CodexTurn } from './codex.ts';
 import {
   automationCols,
   canSee,
@@ -106,7 +106,6 @@ export type Deps = {
   web?: string;
   gh?: string;
   prices?: string;
-  codex?: CodexConfig;
   codexTurn?: CodexTurn;
 };
 
@@ -158,15 +157,14 @@ export async function createApp({
   web,
   gh = 'gh',
   prices,
-  codex,
   codexTurn,
 }: Deps) {
-  const codexModels: Model[] = codex
+  const codexModels: Model[] = codexTurn
     ? [
         {
-          id: codex.model,
-          name: codex.model,
-          hint: 'Through Codex',
+          id: CODEX_DEFAULT_MODEL,
+          name: 'Codex default',
+          hint: 'Uses the model configured in Codex',
           bigContext: false,
           fast: false,
           efforts: CODEX_EFFORTS,
@@ -174,7 +172,6 @@ export async function createApp({
         },
       ]
     : [];
-  const runCodex = codex && (codexTurn ?? createCodexTurn(codex));
   const auth = createAuth(db, secret, https);
   await seedAdmin(auth, db);
   const hub = createHub();
@@ -182,13 +179,13 @@ export async function createApp({
   const attached = openFiles(join(images, 'files'));
   const proxy = createProxy(db);
   const usage = createUsage(home, prices);
-  const runner = createRunner(db, hub, query, store, attached, proxy, tools, runCodex);
+  const runner = createRunner(db, hub, query, store, attached, proxy, tools, codexTurn);
   // Why a thread cannot run on this model right now, or nothing when it can. A proxy model is off the list while
   // the proxy is away, which is worth saying in so many words.
   const unoffered = async (model: string) =>
     !(await proxy.offers(model)) && `${model} is not offered right now. Is the model proxy running?`;
   function codexRefusal(message: NewMessage, thread?: StoredThread) {
-    if (!codex) return 'Codex is not enabled on this server.';
+    if (!codexTurn) return 'Codex is not installed on this server’s PATH.';
     if (message.images.length || message.files.length) return 'Codex threads only accept text.';
     // The shared message format still needs a context value. Codex chooses its own window.
     if (message.context !== '200k' || message.fast)
@@ -198,7 +195,7 @@ export async function createApp({
       (message.model !== thread.model || message.effort !== thread.effort || message.access !== thread.access)
     )
       return 'The model, effort and access of a Codex thread cannot be changed.';
-    if (!thread && message.model !== codex.model) return `${message.model} is not offered by Codex.`;
+    if (!thread && message.model !== CODEX_DEFAULT_MODEL) return `${message.model} is not offered by Codex.`;
     if (!CODEX_EFFORTS.includes(message.effort)) return 'Codex does not support that effort setting.';
   }
   // `user` is whoever is logged in on the browser that sent the request, and `login` is the id of that login.
