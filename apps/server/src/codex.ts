@@ -1,13 +1,13 @@
 import type { Access, Answer, Item } from '@acocrew/shared';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { constants } from 'node:fs';
+import { access, realpath, stat } from 'node:fs/promises';
+import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { nextAt } from './translate.ts';
 
-export type CodexConfig = { home: string; model: string; binary?: string };
+export const CODEX_DEFAULT_MODEL = 'codex-default';
 export type CodexTurn = (params: {
   cwd: string;
   sessionId: string | null;
@@ -37,72 +37,42 @@ const err = (value: unknown) => (value instanceof Error ? value : new Error(Stri
 const MAX_TOOL_TEXT = 20_000;
 const BOOT_MS = 30_000;
 const STOP_MS = 1_000;
-const PROVIDER = 'openai';
-const CHATGPT_BASE = 'https://chatgpt.com/backend-api/';
+// Relative and empty PATH entries would resolve inside a thread's checkout.
+const codexPath = () => (process.env.PATH ?? '').split(delimiter).filter(isAbsolute);
 
-// Empty openai_base_url selects the built-in URL for the actual login mode. Pinning the public API URL instead
-// would also send ChatGPT model requests there. Do not pass proxy settings, provider keys, or the server's secrets.
-const NATIVE_SETTINGS = {
-  model_provider: PROVIDER,
-  openai_base_url: '',
-  chatgpt_base_url: CHATGPT_BASE,
-  'features.respect_system_proxy': false,
-  forced_login_method: 'chatgpt',
-  mcp_servers: {},
+export async function findCodex() {
+  for (const dir of codexPath()) {
+    const binary = join(dir, 'codex');
+    const entry = await stat(binary).catch(() => null);
+    if (
+      entry?.isFile() &&
+      (await access(binary, constants.X_OK).then(
+        () => true,
+        () => false,
+      ))
+    )
+      return binary;
+  }
+}
+
+// Provider credentials belong to App Server, not to model-run shells. Local hooks and MCP tools
+// bypass acocrew's approval flow, so keep them off without overriding login, model, or routing.
+const shellVars = ['PATH', 'SHELL', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'LC_ALL', 'LC_CTYPE'];
+const toolSettings = {
   web_search: 'disabled',
   'features.apps': false,
   'features.plugins': false,
   'features.hooks': false,
   'features.remote_plugin': false,
+  'shell_environment_policy.include_only': shellVars,
 };
-const ARGS = [
-  'app-server',
-  '--stdio',
-  ...Object.entries(NATIVE_SETTINGS).flatMap(([k, v]) => ['-c', `${k}=${JSON.stringify(v)}`]),
-];
+const toolArgs = Object.entries(toolSettings).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]);
 
-function nativeEnv(home: string): NodeJS.ProcessEnv {
-  // Relative and empty PATH entries would resolve in the checkout, before the sandbox starts.
-  const path = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter);
-  if (!path) throw new Error('Codex needs a server PATH with at least one absolute directory.');
-  const env: NodeJS.ProcessEnv = { CODEX_HOME: home, PATH: path };
-  for (const name of [
-    'HOME',
-    'USER',
-    'LOGNAME',
-    'LANG',
-    'LC_ALL',
-    'LC_CTYPE',
-    'TZ',
-    'TERM',
-    'XDG_RUNTIME_DIR',
-    'DBUS_SESSION_BUS_ADDRESS',
-  ]) {
-    if (process.env[name] !== undefined) env[name] = process.env[name];
-  }
-  return env;
-}
-
-async function dedicatedHome(path: string) {
-  if (!isAbsolute(path)) throw new Error('Codex needs an absolute, dedicated home directory.');
-  const home = await realpath(path).catch(() => null);
-  const defaultPath = join(homedir(), '.codex');
-  const defaultHome = await realpath(defaultPath).catch(() => defaultPath);
-  if (!home || home === defaultHome || !(await stat(home)).isDirectory()) {
-    throw new Error('Codex needs an existing home directory separate from the host’s default Codex home.');
-  }
-  return home;
-}
-
-function checkConfig(config: Obj) {
-  for (const [key, value] of Object.entries(NATIVE_SETTINGS)) {
-    const actual = key.split('.').reduce<unknown>((node, part) => obj(node)[part], config);
-    if (
-      key === 'mcp_servers'
-        ? !actual || typeof actual !== 'object' || Array.isArray(actual) || Object.keys(actual).length !== 0
-        : actual !== value
-    ) {
-      throw new Error(`Codex did not apply the required native setting ${key}; no prompt was sent.`);
+function checkTools(config: Obj) {
+  for (const [key, expected] of Object.entries(toolSettings)) {
+    const value = key.split('.').reduce<unknown>((node, part) => obj(node)[part], config);
+    if (JSON.stringify(value) !== JSON.stringify(expected)) {
+      throw new Error(`Codex did not apply the required tool setting ${key}; no prompt was sent.`);
     }
   }
 }
@@ -216,7 +186,7 @@ function hasRollout(path: string) {
 }
 
 // Start a new stdio child for each turn. Keep the rollout path until the new native ID is established.
-export function createCodexTurn(config: CodexConfig): CodexTurn {
+export function createCodexTurn(binary: string): CodexTurn {
   return async ({
     cwd,
     sessionId,
@@ -237,16 +207,17 @@ export function createCodexTurn(config: CodexConfig): CodexTurn {
       onSession(null);
     }
     if (signal.aborted) return 'interrupted';
-    const [home, folder] = await Promise.all([dedicatedHome(config.home), realpath(cwd)]);
+    const folder = await realpath(cwd);
     if (signal.aborted) return 'interrupted';
 
     const group = process.platform !== 'win32';
-    if (config.binary && !isAbsolute(config.binary)) throw new Error('The Codex binary path must be absolute.');
     // Full access must not cause App Server to trust and load settings from the checkout.
     const trust = `projects={${JSON.stringify(folder)}={trust_level="untrusted"}}`;
-    const child = spawn(config.binary ?? 'codex', [...ARGS, '-c', trust], {
+    const env: NodeJS.ProcessEnv = { ...process.env, PATH: codexPath().join(delimiter) };
+    if (env.CODEX_HOME) env.CODEX_HOME = resolve(env.CODEX_HOME);
+    const child = spawn(binary, ['app-server', '--stdio', '-c', trust, ...toolArgs], {
       cwd: folder,
-      env: nativeEnv(home),
+      env,
       detached: group,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -546,26 +517,28 @@ export function createCodexTurn(config: CodexConfig): CodexTurn {
     if (signal.aborted) stop();
 
     async function start() {
-      const initialized = await request('initialize', {
+      await request('initialize', {
         clientInfo: { name: 'acocrew', version: '0.1.0' },
         // 0.160 strips additionalPermissions from command approval requests unless the client opts in.
         capabilities: { experimentalApi: true },
       });
-      if (initialized.codexHome !== home) throw new Error('Codex did not select the dedicated home directory.');
       send({ method: 'initialized' });
-      checkConfig(obj((await request('config/read', { cwd: folder, includeLayers: false })).config));
-      const account = await request('account/read', { refreshToken: false });
-      if (account.requiresOpenaiAuth !== true || obj(account.account).type !== 'chatgpt') {
-        throw new Error('Sign in to ChatGPT in the dedicated Codex home before starting a Codex thread.');
-      }
+      const config = obj((await request('config/read', { cwd: folder, includeLayers: false })).config);
+      checkTools(config);
+      // Codex merges config tables, so an empty table does not disable existing MCP servers.
+      const servers = Object.keys(obj(config.mcp_servers));
       const full = access === 'full';
       const approvalPolicy = full ? 'never' : 'on-request';
       const sandbox = full ? 'danger-full-access' : 'read-only';
       const sandboxPolicy = full ? { type: 'dangerFullAccess' } : { type: 'readOnly', networkAccess: false };
       const options = {
         cwd: folder,
-        model,
-        modelProvider: PROVIDER,
+        config: servers.length
+          ? { mcp_servers: Object.fromEntries(servers.map((name) => [name, { enabled: false }])) }
+          : undefined,
+        // On resume, let Codex restore the saved model and provider. Only an unwritten legacy
+        // thread needs its old model supplied explicitly when starting over.
+        model: sessionId === null && model !== CODEX_DEFAULT_MODEL ? model : undefined,
         approvalPolicy,
         approvalsReviewer: 'user',
         sandbox,
@@ -575,9 +548,6 @@ export function createCodexTurn(config: CodexConfig): CodexTurn {
           ? await request('thread/start', { ...options, ephemeral: false })
           : await request('thread/resume', { ...options, threadId: sessionId, excludeTurns: true });
       const thread = obj(opened.thread);
-      if (opened.modelProvider !== PROVIDER || thread.modelProvider !== PROVIDER || opened.model !== model) {
-        throw new Error('Codex did not open the requested native OpenAI model; no prompt was sent.');
-      }
       if (
         opened.cwd !== folder ||
         opened.approvalPolicy !== approvalPolicy ||

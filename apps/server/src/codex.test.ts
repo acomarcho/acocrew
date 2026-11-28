@@ -1,10 +1,10 @@
 import type { Answer, Item } from '@acocrew/shared';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { delimiter, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, test, vi } from 'vite-plus/test';
-import { CodexTeardownError, createCodexTurn, type CodexTurn } from './codex.ts';
+import { CODEX_DEFAULT_MODEL, CodexTeardownError, createCodexTurn, findCodex, type CodexTurn } from './codex.ts';
 
 type TurnParams = Parameters<CodexTurn>[0];
 type Wire = {
@@ -14,10 +14,10 @@ type Wire = {
   result?: unknown;
   error?: unknown;
   pid?: number;
-  env?: NodeJS.ProcessEnv;
+  env?: Record<string, string | boolean>;
   argv?: string[];
 };
-const model = 'gpt-5.4';
+const model = CODEX_DEFAULT_MODEL;
 const threadId = '019fed00-0000-7000-8000-000000000001';
 const turnId = '019fed00-0000-7000-8000-000000000002';
 const binary = fileURLToPath(new URL('./codex.fake.mjs', import.meta.url));
@@ -27,17 +27,19 @@ afterEach(async () => {
   await Promise.all(folders.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function fixture(scenario: string, settings?: Partial<Parameters<typeof createCodexTurn>[0]>) {
+async function fixture(scenario: string, cli = binary) {
   const root = await mkdtemp(join(homedir(), '.acocrew-codex-test-'));
   folders.push(root);
-  const home = join(root, 'home');
+  const home = join(root, '.codex');
+  vi.stubEnv('HOME', root);
+  vi.stubEnv('CODEX_HOME', undefined);
   const cwd = join(root, 'worktree');
   await Promise.all([mkdir(home), mkdir(cwd)]);
   await writeFile(join(cwd, 'scenario'), scenario);
   const stop = new AbortController();
   const sessions: [string | null, string | undefined][] = [];
   const updates: { item: Item; save: boolean }[] = [];
-  const run = createCodexTurn({ home, model, binary, ...settings });
+  const run = createCodexTurn(cli);
   const call = (params?: Partial<TurnParams>) =>
     run({
       cwd,
@@ -78,15 +80,11 @@ const expectExited = (wire: Wire[]) => {
   for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow('ESRCH');
 };
 
-test('persists the native ID before input, isolates the child, and saves final text and tools once', async () => {
+test('uses the local Codex home and proxy, then saves the native ID, text and tools once', async () => {
   const path = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter);
   vi.stubEnv('PATH', `.${delimiter}${delimiter}${path}${delimiter}bin`);
-  vi.stubEnv('OPENAI_API_KEY', 'sentinel');
-  vi.stubEnv('OPENAI_BASE_URL', 'https://example.invalid');
+  vi.stubEnv('CODEX_FAKE_PROVIDER_KEY', 'sentinel');
   vi.stubEnv('HTTPS_PROXY', 'https://example.invalid');
-  vi.stubEnv('CODEX_HOME', '/not-the-dedicated-home');
-  vi.stubEnv('ANTHROPIC_API_KEY', 'sentinel');
-  vi.stubEnv('ACOCREW_SECRET_TEST', 'sentinel');
   const f = await fixture('normal');
   await expect(f.call()).resolves.toBe('completed');
   const wire = await f.wire();
@@ -94,34 +92,26 @@ test('persists the native ID before input, isolates the child, and saves final t
     [threadId, join(f.home, `${threadId}.jsonl`)],
     [threadId, undefined],
   ]);
-  expect(wire[0].env).toMatchObject({ CODEX_HOME: f.home, PATH: path });
-  for (const name of ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'HTTPS_PROXY', 'ANTHROPIC_API_KEY', 'ACOCREW_SECRET_TEST']) {
-    expect(wire[0].env).not.toHaveProperty(name);
-  }
-  expect(wire[0].argv).toEqual(
-    expect.arrayContaining([
-      'app-server',
-      '--stdio',
-      'model_provider="openai"',
-      'openai_base_url=""',
-      'chatgpt_base_url="https://chatgpt.com/backend-api/"',
-      `projects={${JSON.stringify(f.cwd)}={trust_level="untrusted"}}`,
-    ]),
+  expect(wire[0].env).toEqual({ HOME: join(f.home, '..'), PATH: path, testProviderKey: true, testProxy: true });
+  expect(wire[0].argv?.slice(0, 4)).toEqual([
+    'app-server',
+    '--stdio',
+    '-c',
+    `projects={${JSON.stringify(f.cwd)}={trust_level="untrusted"}}`,
+  ]);
+  expect(wire[0].argv).not.toEqual(
+    expect.arrayContaining([expect.stringMatching(/^(model_provider|openai_base_url|forced_login_method)=/)]),
   );
   expect(wire.flatMap((line) => (line.method ? [line.method] : []))).toEqual([
     'initialize',
     'initialized',
     'config/read',
-    'account/read',
     'thread/start',
     'turn/start',
   ]);
   expect(method(wire, 'initialize')?.params).toMatchObject({ capabilities: { experimentalApi: true } });
-  expect(method(wire, 'account/read')?.params).toEqual({ refreshToken: false });
   expect(method(wire, 'thread/start')?.params).toEqual({
     cwd: f.cwd,
-    model,
-    modelProvider: 'openai',
     approvalPolicy: 'on-request',
     approvalsReviewer: 'user',
     sandbox: 'read-only',
@@ -150,6 +140,16 @@ test('persists the native ID before input, isolates the child, and saves final t
   expectExited(wire);
 });
 
+test('disables each configured MCP server for both new and resumed threads', async () => {
+  const f = await fixture('mcp-config');
+  await expect(f.call()).resolves.toBe('completed');
+  await expect(f.call({ sessionId: threadId })).resolves.toBe('completed');
+  const wire = await f.wire();
+  for (const request of ['thread/start', 'thread/resume']) {
+    expect(method(wire, request)?.params?.config).toEqual({ mcp_servers: { personal: { enabled: false } } });
+  }
+});
+
 test('drains the child output pipe after the terminal event without publishing late rows', async () => {
   const f = await fixture('late-output');
   await expect(f.call()).resolves.toBe('completed');
@@ -163,9 +163,9 @@ test('resumes the same native thread using a fresh child and never reuses transc
   const f = await fixture('normal');
   await expect(f.call()).resolves.toBe('completed');
   const first = messages(f.updates).at(-1)?.item;
-  await expect(f.call({ sessionId: threadId, access: 'full', effort: '', text: 'follow-up' })).resolves.toBe(
-    'completed',
-  );
+  await expect(
+    f.call({ sessionId: threadId, model: 'legacy-model', access: 'full', effort: '', text: 'follow-up' }),
+  ).resolves.toBe('completed');
   const wire = await f.wire();
   expect(wire.filter((line) => line.method === 'thread/start')).toHaveLength(1);
   expect(f.sessions).toEqual([
@@ -179,6 +179,8 @@ test('resumes the same native thread using a fresh child and never reuses transc
     sandbox: 'danger-full-access',
     approvalPolicy: 'never',
   });
+  expect(method(wire, 'thread/resume')?.params).not.toHaveProperty('model');
+  expect(method(wire, 'thread/resume')?.params).not.toHaveProperty('modelProvider');
   expect(wire.filter((line) => line.method === 'turn/start')[1].params).toMatchObject({
     threadId,
     input: [{ text: 'follow-up' }],
@@ -192,10 +194,8 @@ test('resumes the same native thread using a fresh child and never reuses transc
 });
 
 test.each([
-  ['wrong-config', 'openai_base_url', false],
-  ['mcp-config', 'mcp_servers', false],
-  ['api-key', 'Sign in to ChatGPT', false],
-  ['wrong-provider', 'native OpenAI model', false],
+  ['hooks-config', 'features.hooks', false],
+  ['shell-config', 'shell_environment_policy.include_only', false],
   ['wrong-sandbox', 'access settings', false],
   ['wrong-id', 'requested persistent, idle thread', true],
   ['resume-error', 'no rollout found', true],
@@ -403,10 +403,28 @@ test.each([
   expectExited(await f.wire());
 });
 
-test('rejects a missing dedicated home or CLI before a prompt can run', async () => {
-  const missingHome = await fixture('normal', { home: join(homedir(), '.acocrew-codex-home-does-not-exist') });
-  await expect(missingHome.call()).rejects.toThrow('existing home directory');
-  const missingCli = await fixture('normal', { binary: '/no/such/codex-binary' });
+test('resolves a relative native Codex home from the server, not the checkout', async () => {
+  const f = await fixture('normal');
+  vi.stubEnv('CODEX_HOME', relative(process.cwd(), f.home));
+  await expect(f.call()).resolves.toBe('completed');
+  expect((await f.wire())[0].env?.CODEX_HOME).toBe(f.home);
+});
+
+test('finds the first executable Codex on the absolute PATH', async () => {
+  const f = await fixture('normal');
+  const bin = join(f.cwd, 'bin');
+  await mkdir(bin);
+  await mkdir(join(f.cwd, 'codex'));
+  await writeFile(join(f.home, 'codex'), 'not executable');
+  await symlink(binary, join(bin, 'codex'));
+  vi.stubEnv('PATH', ['.', '', f.cwd, f.home].join(delimiter));
+  await expect(findCodex()).resolves.toBeUndefined();
+  vi.stubEnv('PATH', [process.env.PATH, bin].join(delimiter));
+  await expect(findCodex()).resolves.toBe(join(bin, 'codex'));
+});
+
+test('reports a missing CLI before a prompt can run', async () => {
+  const missingCli = await fixture('normal', '/no/such/codex-binary');
   await expect(missingCli.call()).rejects.toThrow('Could not launch Codex');
   expect(await missingCli.wire()).toEqual([]);
 });

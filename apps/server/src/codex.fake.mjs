@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // A local child speaking the Codex 0.160.0 stdio protocol. No model or network calls.
 import { appendFileSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const scenario = readFileSync('scenario', 'utf8');
 const cwd = process.cwd();
+const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
 const threadId = '019fed00-0000-7000-8000-000000000001';
 const turnId = '019fed00-0000-7000-8000-000000000002';
 const agent = {
@@ -41,7 +43,17 @@ const complete = (status, items, error) => ({
   params: { threadId, turn: turn(status, items, error) },
 });
 
-record({ pid: process.pid, argv: process.argv.slice(2), env: process.env });
+record({
+  pid: process.pid,
+  argv: process.argv.slice(2),
+  env: {
+    HOME: process.env.HOME,
+    CODEX_HOME: process.env.CODEX_HOME,
+    PATH: process.env.PATH,
+    testProviderKey: process.env.CODEX_FAKE_PROVIDER_KEY === 'sentinel',
+    testProxy: process.env.HTTPS_PROXY === 'https://example.invalid',
+  },
+});
 const input = createInterface({ input: process.stdin });
 if (scenario === 'stubborn' || scenario === 'eof') {
   process.on('SIGTERM', () => {});
@@ -119,7 +131,7 @@ input.on('line', (line) => {
         send(
           response(id, {
             userAgent: 'acocrew/0.160.0',
-            codexHome: process.env.CODEX_HOME,
+            codexHome,
             platformFamily: 'unix',
             platformOs: 'linux',
           }),
@@ -129,30 +141,22 @@ input.on('line', (line) => {
       return;
     case 'config/read': {
       const config = {};
-      for (let i = 2; i < process.argv.slice(2).length; i += 2) {
-        const raw = process.argv[i + 3];
-        const at = raw.indexOf('=');
-        const [key, field] = raw.slice(0, at).split('.');
-        if (key === 'projects') continue;
-        const value = JSON.parse(raw.slice(at + 1));
+      for (const raw of process.argv.slice(6).filter((arg) => arg !== '-c')) {
+        const [key, field] = raw.slice(0, raw.indexOf('=')).split('.');
+        const value = JSON.parse(raw.slice(raw.indexOf('=') + 1));
         if (field) (config[key] ??= {})[field] = value;
         else config[key] = value;
       }
-      if (scenario === 'wrong-config') config.openai_base_url = 'https://example.invalid';
-      if (scenario === 'mcp-config') config.mcp_servers = { inherited: { enabled: true } };
+      if (scenario === 'mcp-config') config.mcp_servers = { personal: { command: '/bin/false' } };
+      if (scenario === 'hooks-config') config.features.hooks = true;
+      if (scenario === 'shell-config') config.shell_environment_policy.include_only = [];
       return send(response(id, { config, origins: {} }));
     }
-    case 'account/read':
-      return send(
-        response(id, {
-          requiresOpenaiAuth: true,
-          account: scenario === 'api-key' ? { type: 'apiKey' } : { type: 'chatgpt', email: null, planType: 'plus' },
-        }),
-      );
     case 'thread/start':
     case 'thread/resume': {
       if (scenario === 'resume-error') return send({ id, error: { code: -32600, message: 'no rollout found' } });
-      const modelProvider = scenario === 'wrong-provider' ? 'proxy' : params.modelProvider;
+      const modelProvider = 'local-proxy';
+      const model = params.model ?? 'proxy-default';
       const sandbox =
         params.sandbox === 'read-only'
           ? { type: 'readOnly', networkAccess: scenario === 'wrong-sandbox' }
@@ -166,9 +170,9 @@ input.on('line', (line) => {
         updatedAt: 1,
         preview: '',
         projectId: null,
-        path: join(process.env.CODEX_HOME, `${threadId}.jsonl`),
+        path: join(codexHome, `${threadId}.jsonl`),
         modelProvider,
-        model: params.model,
+        model,
         cwd,
         ephemeral: false,
         turns: [],
@@ -178,7 +182,7 @@ input.on('line', (line) => {
         response(id, {
           thread,
           modelProvider,
-          model: params.model,
+          model,
           cwd,
           sandbox,
           approvalPolicy: params.approvalPolicy,
@@ -190,7 +194,7 @@ input.on('line', (line) => {
       if (scenario === 'stubborn') return;
       if (scenario === 'reject-start') return send({ id, error: { code: -32602, message: 'Turn rejected.' } });
       // App Server writes native history after it accepts the first input, not at thread/start.
-      appendFileSync(join(process.env.CODEX_HOME, `${threadId}.jsonl`), 'turn\n');
+      appendFileSync(join(codexHome, `${threadId}.jsonl`), 'turn\n');
       const ack = response(id, { turn: turn('inProgress') });
       if (scenario === 'late-stop-confirmation') return send(ack);
       if (scenario === 'early-stop') return void setTimeout(() => send(ack), 150);
