@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, realpath, stat } from 'node:fs/promises';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { nextAt } from './translate.ts';
 
@@ -52,6 +52,28 @@ export async function findCodex() {
       ))
     )
       return binary;
+  }
+}
+
+// Provider credentials belong to App Server, not to model-run shells. Local hooks and MCP tools
+// bypass acocrew's approval flow, so keep them off without overriding login, model, or routing.
+const shellVars = ['PATH', 'SHELL', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'LC_ALL', 'LC_CTYPE'];
+const toolSettings = {
+  web_search: 'disabled',
+  'features.apps': false,
+  'features.plugins': false,
+  'features.hooks': false,
+  'features.remote_plugin': false,
+  'shell_environment_policy.include_only': shellVars,
+};
+const toolArgs = Object.entries(toolSettings).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]);
+
+function checkTools(config: Obj) {
+  for (const [key, expected] of Object.entries(toolSettings)) {
+    const value = key.split('.').reduce<unknown>((node, part) => obj(node)[part], config);
+    if (JSON.stringify(value) !== JSON.stringify(expected)) {
+      throw new Error(`Codex did not apply the required tool setting ${key}; no prompt was sent.`);
+    }
   }
 }
 
@@ -191,9 +213,11 @@ export function createCodexTurn(binary: string): CodexTurn {
     const group = process.platform !== 'win32';
     // Full access must not cause App Server to trust and load settings from the checkout.
     const trust = `projects={${JSON.stringify(folder)}={trust_level="untrusted"}}`;
-    const child = spawn(binary, ['app-server', '--stdio', '-c', trust], {
+    const env: NodeJS.ProcessEnv = { ...process.env, PATH: codexPath().join(delimiter) };
+    if (env.CODEX_HOME) env.CODEX_HOME = resolve(env.CODEX_HOME);
+    const child = spawn(binary, ['app-server', '--stdio', '-c', trust, ...toolArgs], {
       cwd: folder,
-      env: { ...process.env, PATH: codexPath().join(delimiter) },
+      env,
       detached: group,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -499,12 +523,19 @@ export function createCodexTurn(binary: string): CodexTurn {
         capabilities: { experimentalApi: true },
       });
       send({ method: 'initialized' });
+      const config = obj((await request('config/read', { cwd: folder, includeLayers: false })).config);
+      checkTools(config);
+      // Codex merges config tables, so an empty table does not disable existing MCP servers.
+      const servers = Object.keys(obj(config.mcp_servers));
       const full = access === 'full';
       const approvalPolicy = full ? 'never' : 'on-request';
       const sandbox = full ? 'danger-full-access' : 'read-only';
       const sandboxPolicy = full ? { type: 'dangerFullAccess' } : { type: 'readOnly', networkAccess: false };
       const options = {
         cwd: folder,
+        config: servers.length
+          ? { mcp_servers: Object.fromEntries(servers.map((name) => [name, { enabled: false }])) }
+          : undefined,
         // On resume, let Codex restore the saved model and provider. Only an unwritten legacy
         // thread needs its old model supplied explicitly when starting over.
         model: sessionId === null && model !== CODEX_DEFAULT_MODEL ? model : undefined,

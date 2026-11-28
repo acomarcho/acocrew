@@ -1,7 +1,7 @@
 import type { Answer, Item } from '@acocrew/shared';
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { delimiter, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, test, vi } from 'vite-plus/test';
 import { CODEX_DEFAULT_MODEL, CodexTeardownError, createCodexTurn, findCodex, type CodexTurn } from './codex.ts';
@@ -93,15 +93,19 @@ test('uses the local Codex home and proxy, then saves the native ID, text and to
     [threadId, undefined],
   ]);
   expect(wire[0].env).toEqual({ HOME: join(f.home, '..'), PATH: path, testProviderKey: true, testProxy: true });
-  expect(wire[0].argv).toEqual([
+  expect(wire[0].argv?.slice(0, 4)).toEqual([
     'app-server',
     '--stdio',
     '-c',
     `projects={${JSON.stringify(f.cwd)}={trust_level="untrusted"}}`,
   ]);
+  expect(wire[0].argv).not.toEqual(
+    expect.arrayContaining([expect.stringMatching(/^(model_provider|openai_base_url|forced_login_method)=/)]),
+  );
   expect(wire.flatMap((line) => (line.method ? [line.method] : []))).toEqual([
     'initialize',
     'initialized',
+    'config/read',
     'thread/start',
     'turn/start',
   ]);
@@ -134,6 +138,16 @@ test('uses the local Codex home and proxy, then saves the native ID, text and to
     { save: true, item: { name: 'File changes', done: true, failed: true } },
   ]);
   expectExited(wire);
+});
+
+test('disables each configured MCP server for both new and resumed threads', async () => {
+  const f = await fixture('mcp-config');
+  await expect(f.call()).resolves.toBe('completed');
+  await expect(f.call({ sessionId: threadId })).resolves.toBe('completed');
+  const wire = await f.wire();
+  for (const request of ['thread/start', 'thread/resume']) {
+    expect(method(wire, request)?.params?.config).toEqual({ mcp_servers: { personal: { enabled: false } } });
+  }
 });
 
 test('drains the child output pipe after the terminal event without publishing late rows', async () => {
@@ -180,6 +194,8 @@ test('resumes the same native thread using a fresh child and never reuses transc
 });
 
 test.each([
+  ['hooks-config', 'features.hooks', false],
+  ['shell-config', 'shell_environment_policy.include_only', false],
   ['wrong-sandbox', 'access settings', false],
   ['wrong-id', 'requested persistent, idle thread', true],
   ['resume-error', 'no rollout found', true],
@@ -385,6 +401,13 @@ test.each([
   const f = await fixture(scenario);
   await expect(f.call()).rejects.toThrow(error);
   expectExited(await f.wire());
+});
+
+test('resolves a relative native Codex home from the server, not the checkout', async () => {
+  const f = await fixture('normal');
+  vi.stubEnv('CODEX_HOME', relative(process.cwd(), f.home));
+  await expect(f.call()).resolves.toBe('completed');
+  expect((await f.wire())[0].env?.CODEX_HOME).toBe(f.home);
 });
 
 test('finds the first executable Codex on the absolute PATH', async () => {

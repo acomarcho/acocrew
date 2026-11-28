@@ -139,6 +139,19 @@ input.on('line', (line) => {
       return;
     case 'initialized':
       return;
+    case 'config/read': {
+      const config = {};
+      for (const raw of process.argv.slice(6).filter((arg) => arg !== '-c')) {
+        const [key, field] = raw.slice(0, raw.indexOf('=')).split('.');
+        const value = JSON.parse(raw.slice(raw.indexOf('=') + 1));
+        if (field) (config[key] ??= {})[field] = value;
+        else config[key] = value;
+      }
+      if (scenario === 'mcp-config') config.mcp_servers = { personal: { command: '/bin/false' } };
+      if (scenario === 'hooks-config') config.features.hooks = true;
+      if (scenario === 'shell-config') config.shell_environment_policy.include_only = [];
+      return send(response(id, { config, origins: {} }));
+    }
     case 'thread/start':
     case 'thread/resume': {
       if (scenario === 'resume-error') return send({ id, error: { code: -32600, message: 'no rollout found' } });
