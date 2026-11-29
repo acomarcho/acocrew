@@ -1,10 +1,11 @@
 // Tools that Claude in a thread can use on acocrew itself: start a thread, list threads, read one, write in one.
 // They run inside the server. Each Claude process gets its own set, made for the thread it runs in, so the tools
 // know who is asking without any login: they act as the person who owns that thread.
-import { ACCESS, CONTEXTS, EFFORTS, type Access, type NewMessage, type Visibility } from '@acocrew/shared';
+import { ACCESS, CONTEXTS, EFFORTS, type Access, type Agent, type NewMessage, type Visibility } from '@acocrew/shared';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
+import { CODEX_DEFAULT_MODEL } from './codex.ts';
 import { canSee, loadItems, threadCols, type Db, type StoredThread } from './db.ts';
 import { listPlaces } from './git.ts';
 import { channels, threads } from './schema.ts';
@@ -18,6 +19,7 @@ export type ThreadOps = {
     message: NewMessage,
     pick: { from?: string; path?: string },
     starter: { userId: string; visibility: Visibility; shared: string[] },
+    agent: Agent,
   ): Promise<StoredThread | { error: string }>;
   // Hands a message to a thread. Gives back why not, or nothing when it went.
   send(threadId: string, message: NewMessage, userId: string): Promise<string | undefined>;
@@ -31,16 +33,18 @@ const shown = (thread: StoredThread) => ({
   id: thread.id,
   title: thread.title,
   status: thread.status,
+  agent: thread.agent,
   path: thread.path,
   branch: thread.branch,
   updatedAt: new Date(thread.updatedAt).toISOString(),
 });
 
 const INSTRUCTIONS = `These tools work on acocrew, the team chat app this conversation runs in. An acocrew thread
-(also called a session) is its own Claude conversation in a repository, that people can watch and reply to.
+(also called a session) is its own Claude or Codex conversation in a repository, that people can watch and reply to.
 - start_thread starts one. Use it when the user asks for a new acocrew thread or session, or wants work split
   into threads they can follow. By default it gets a new worktree from the newest main branch. When the user
-  wants it in this worktree (this folder, here), pass worktree: "this".
+  wants it in this worktree (this folder, here), pass worktree: "this". Claude is the default; pass
+  agent: "codex" when the user wants Codex, and leave model and context unset.
 - list_threads, read_thread and send_message check on threads and reply in them.
 People read your replies in acocrew. To show them an image (png, jpg, gif, webp, svg), an HTML page or an
 Excalidraw drawing (.excalidraw), save it inside the folder you work in and put \`![title](path)\` in your reply.
@@ -82,16 +86,17 @@ export function threadTools(threadId: string, { db, start, send }: ThreadOps) {
             .string()
             .optional()
             .describe('Branch a new worktree starts from. Default: the remote main branch. Not used with "this".'),
-          model: z.string().default('claude-opus-5-5'),
+          agent: z.enum(['claude', 'codex']).default('claude').describe('The coding agent for the new thread.'),
+          model: z.string().optional().describe('Claude model. Omit for Codex to use its configured default.'),
           effort: z.enum(ids(EFFORTS)).default('medium'),
-          context: z.enum(ids(CONTEXTS)).default('1m'),
+          context: z.enum(ids(CONTEXTS)).optional().describe('Claude context size. Omit for Codex.'),
           fast: z.boolean().default(false),
           access: z
             .enum(ids(ACCESS))
             .optional()
             .describe('"full": acts without asking. "ask": asks first. Default: the same as this thread.'),
         },
-        async ({ text, worktree, from, access, ...settings }) => {
+        async ({ text, worktree, from, agent, access, model, context, effort, fast }) => {
           const thread = caller();
           const repo = db.select().from(channels).where(eq(channels.id, thread.channelId)).get()!.path;
           // The start screen offers the remote's main branch first (see listPlaces). Starting from it fetches it.
@@ -104,14 +109,17 @@ export function threadTools(threadId: string, { db, start, send }: ThreadOps) {
             text,
             images: [],
             files: [],
-            ...settings,
+            model: model ?? (agent === 'codex' ? CODEX_DEFAULT_MODEL : 'claude-opus-5-5'),
+            context: context ?? (agent === 'codex' ? '200k' : '1m'),
+            effort,
+            fast,
             access: (access as Access) ?? thread.access,
           };
           // Seen by the same people as this thread, never fewer or more: it reaches what they all see (see
           // `reachable`), and who sees a thread is for its owner to decide.
           const { createdBy, visibility, shared } = thread;
           const starter = { userId: createdBy ?? '', visibility, shared };
-          const made = await start(thread.channelId, message, pick, starter);
+          const made = await start(thread.channelId, message, pick, starter, agent);
           return 'error' in made ? refuse(made.error) : answer(shown(made));
         },
       ),
