@@ -518,14 +518,32 @@ export async function createApp({
     if (agent === 'claude') void runner.name(thread.id);
     return thread;
   }
+  // Browser and MCP starts share model validation and shutdown tracking.
+  async function startCheckedThread(
+    channel: typeof channels.$inferSelect,
+    message: NewMessage,
+    pick: Where,
+    starter: Starter,
+    agent: Thread['agent'],
+  ): Promise<Thread | Refusal> {
+    const why = agent === 'codex' ? codexRefusal(message) : await unoffered(message.model);
+    if (why) return { error: why, status: 400 };
+    const starting = startThread(channel, message, pick, starter, agent);
+    if (agent !== 'codex') return starting;
+    pendingCodexStarts.add(starting);
+    try {
+      return await starting;
+    } finally {
+      pendingCodexStarts.delete(starting);
+    }
+  }
+
   // What Claude in a thread can do on acocrew itself, checked like what a person sends.
   function tools(threadId: string) {
     return threadTools(threadId, {
       db,
-      async start(channelId, message, pick, starter) {
-        const why = await unoffered(message.model);
-        return why ? { error: why } : startThread(findChannel(channelId)!, message, pick, starter);
-      },
+      start: (channelId, message, pick, starter, agent) =>
+        startCheckedThread(findChannel(channelId)!, message, pick, starter, agent),
       async send(id, message, userId) {
         const row = db.select({ agent: threads.agent }).from(threads).where(eq(threads.id, id)).get();
         if (row?.agent === 'codex') return 'Send messages to Codex threads from the app.';
@@ -551,16 +569,8 @@ export async function createApp({
     const visibility = readVisibility(body.visibility);
     if (!message || !channel || !visibility)
       return c.json({ error: 'Needs a channel, a message and a full set of settings.' }, 400);
-    const why = agent === 'codex' ? codexRefusal(message) : await unoffered(message.model);
-    if (why) return refuse(c, why);
-    const starting = startThread(channel, message, body, { userId: c.get('user').id, visibility }, agent);
-    if (agent === 'codex') pendingCodexStarts.add(starting);
-    try {
-      const thread = await starting;
-      return 'error' in thread ? c.json({ error: thread.error }, thread.status) : c.json(thread);
-    } finally {
-      pendingCodexStarts.delete(starting);
-    }
+    const thread = await startCheckedThread(channel, message, body, { userId: c.get('user').id, visibility }, agent);
+    return 'error' in thread ? c.json({ error: thread.error }, thread.status) : c.json(thread);
   });
 
   // One run of an automation: its message in a fresh thread, in a new worktree, as the person who made it.

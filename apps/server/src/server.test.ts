@@ -3402,7 +3402,7 @@ test.each([false, true])(
   },
 );
 
-test('shutdown waits for a pending Codex worktree to roll back without exposing it to other threads', async () => {
+test.each(['browser', 'MCP'])('shutdown waits for a Codex start from %s to roll back its worktree', async (source) => {
   const channel = await addChannel();
   const { turn } = codexFixture();
   const { app, close } = await createApp({
@@ -3414,6 +3414,21 @@ test('shutdown waits for a pending Codex worktree to roll back without exposing 
     secret: 'test',
     codexTurn: turn,
   });
+  const initial = await gitModule.listPlaces(channel.path);
+  const from = initial.worktrees[0].branch;
+  const headers = { ...browser(), host: new URL(url('')).host };
+  const request = async (settings: object = { ...CODEX_START, from }) =>
+    app.request(url('/api/threads'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ channelId: channel.id, text: 'first prompt', ...settings }),
+    });
+  let tools: Awaited<ReturnType<typeof acocrewTools>> | undefined;
+  if (source === 'MCP') {
+    expect((await request({ ...HAIKU, path: channel.path })).ok).toBe(true);
+    tools = await acocrewTools();
+  }
+  const before = allThreads().map((thread) => thread.id);
   let placed!: () => void;
   let release!: () => void;
   const made = new Promise<void>((resolve) => {
@@ -3433,20 +3448,21 @@ test('shutdown waits for a pending Codex worktree to roll back without exposing 
     git.mockRestore();
     await close();
   });
-  const initial = await gitModule.listPlaces(channel.path);
-  const from = initial.worktrees[0].branch;
-  const headers = { ...browser(), host: new URL(url('')).host };
-  const request = async (settings: object = { ...CODEX_START, from }) =>
-    app.request(url('/api/threads'), {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ channelId: channel.id, text: 'first prompt', ...settings }),
-    });
-  const response = request();
+  const launch = async (): Promise<{ error?: string; status?: number }> => {
+    if (tools) return tools.call('start_thread', { agent: 'codex', text: 'first prompt', from });
+    const res = await request();
+    const { error } = (await res.json()) as { error?: string };
+    return { error, status: res.status };
+  };
+  const refusal = {
+    error: 'The server is shutting down. Try again after it restarts.',
+    ...(tools ? {} : { status: 503 }),
+  };
+  const response = launch();
   await Promise.race([
     made,
-    response.then(async (res) => {
-      throw new Error(await res.text());
+    response.then((result) => {
+      throw new Error(JSON.stringify(result));
     }),
   ]);
   const pending = (await gitModule.listPlaces(channel.path)).worktrees.find(
@@ -3462,12 +3478,12 @@ test('shutdown waits for a pending Codex worktree to roll back without exposing 
   const closing = close().then(() => {
     drained = true;
   });
-  expect((await request()).status).toBe(503);
+  expect(await launch()).toEqual(refusal);
   expect(drained).toBe(false);
   release();
   await closing;
-  expect((await response).status).toBe(503);
-  expect(allThreads()).toEqual([]);
+  expect(await response).toEqual(refusal);
+  expect(allThreads().map((thread) => thread.id)).toEqual(before);
   expect(turn).not.toHaveBeenCalled();
   expect(await gitModule.listPlaces(channel.path)).toEqual(initial);
 });
@@ -3720,7 +3736,7 @@ test('asked for a thread in this worktree, Claude starts it in its own folder, a
   expect(await inRepo.call('start_thread', { text: 'more', worktree: 'this' })).toMatchObject({ path: null });
 });
 
-test('Codex threads accept direct messages only; MCP and automations still start Claude threads', async () => {
+test('Codex threads accept direct messages only; MCP and automations default to Claude', async () => {
   const { turn } = codexFixture();
   await serve(TWO_TURNS, undefined, { codexTurn: turn });
   const tab = await connect();
@@ -3740,6 +3756,59 @@ test('Codex threads accept direct messages only; MCP and automations still start
   const run = (await (await post(`${AUTOMATIONS_PATH}/${automation.id}/run`)).json()) as Thread;
   expect(run.agent).toBe('claude');
   expect(turn).toHaveBeenCalledTimes(1);
+});
+
+test('MCP can start a Codex thread with the caller’s sharing and access, and Codex resumes it', async () => {
+  const { turn, approvals } = codexFixture();
+  await serve(TWO_TURNS, undefined, { codexTurn: turn });
+  const jordan = await teammate('jordan', 'Jordan');
+  const tab = await connect();
+  const caller = await startThread('make notes', { ...HAIKU, access: 'ask' });
+  await tab.status(caller.id, 'done');
+  await post(`/api/threads/${caller.id}/shares`, { userId: jordan.id, shared: true });
+  const jordanTab = await as(jordan.cookie, connect);
+  const tools = await acocrewTools();
+  const made = await tools.call('start_thread', { agent: 'codex', text: 'check the notes', worktree: 'this' });
+  expect(made).toMatchObject({ id: expect.any(String), agent: 'codex', path: caller.path });
+  const child = await tab.status(made.id, 'needs');
+  expect(child).toMatchObject({
+    ...CODEX_START,
+    channelId: caller.channelId,
+    createdBy: caller.createdBy,
+    visibility: 'private',
+    shared: [jordan.id],
+  });
+  const heard = await jordanTab.until('thread', (event) => event.thread.id === child.id);
+  expect(heard.thread).toMatchObject({ agent: 'codex', shared: [jordan.id] });
+  expect(await answer(child, { toolId: 'codex-approval', decision: 'approve' })).toMatchObject({ status: 200 });
+  await tab.status(child.id, 'done');
+  expect(approvals).toEqual([{ toolId: 'codex-approval', decision: 'approve' }]);
+  expect((await say(child, 'keep going', CODEX_MESSAGE)).status).toBe(200);
+  await tab.status(child.id, 'done');
+  expect(turn.mock.calls.map(([call]) => [call.text, call.sessionId, call.model, call.access])).toEqual([
+    ['check the notes', null, CODEX_DEFAULT_MODEL, 'ask'],
+    ['keep going', CODEX_SESSION, CODEX_DEFAULT_MODEL, 'ask'],
+  ]);
+  expect(await tools.call('read_thread', { id: child.id })).toMatchObject({
+    agent: 'codex',
+    messages: expect.arrayContaining([{ by: 'codex', text: 'Codex: keep going' }]),
+  });
+  expect(claude.calls).toHaveLength(1);
+});
+
+test('MCP refuses a Codex start when Codex is missing or the supplied settings are invalid', async () => {
+  const start = async (settings: object = {}) => {
+    await startThread('make notes');
+    const tools = await acocrewTools();
+    return tools.call('start_thread', { agent: 'codex', text: 'do not start', ...settings });
+  };
+  const copies = git(shop, 'worktree', 'list');
+  expect(await start()).toEqual({ error: 'Codex is not installed on this server’s PATH.' });
+  const { turn } = codexFixture();
+  await serve(TWO_TURNS, undefined, { codexTurn: turn });
+  expect(await start({ model: HAIKU.model })).toEqual({ error: `${HAIKU.model} is not offered by Codex.` });
+  expect(turn).not.toHaveBeenCalled();
+  expect(git(shop, 'worktree', 'list')).toBe(copies);
 });
 
 test('Claude can list the threads in its repository that its owner sees, read one, and write in it', async () => {
