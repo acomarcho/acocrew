@@ -3269,7 +3269,7 @@ test('Codex discovers models and skills, and changes settings with attachments o
   await vi.waitFor(() => expect(turn.mock.calls[2]?.[0]).toMatchObject({ sessionId: CODEX_SESSION, text: '/compact' }));
 });
 
-test('a queued Codex reply keeps its own access and cannot queue a native review over it', async () => {
+test('queued Codex settings are applied and acknowledged only when their own reply starts', async () => {
   let release!: () => void;
   const paused = new Promise<void>((resolve) => {
     release = resolve;
@@ -3283,19 +3283,39 @@ test('a queued Codex reply keeps its own access and cannot queue a native review
   await serve([], undefined, { codexTurn: turn });
   const tab = await connect();
   const thread = await startThread('first', CODEX_START);
+  let nextAt: number;
+  let lastAt: number;
   try {
-    expect((await say(thread, 'next', { ...CODEX_MESSAGE, access: 'full' })).status).toBe(200);
+    const next = await say(thread, 'next', { ...CODEX_MESSAGE, access: 'full', codexStandard: true });
+    expect(next.status).toBe(200);
+    nextAt = ((await next.json()) as { at: number }).at;
     expect((await say(thread, '/review', CODEX_MESSAGE)).status).toBe(400);
-    expect((await say(thread, 'last', CODEX_MESSAGE)).status).toBe(200);
+    const last = await say(thread, 'last', CODEX_MESSAGE);
+    expect(last.status).toBe(200);
+    lastAt = ((await last.json()) as { at: number }).at;
+    expect(lastAt).toBeGreaterThan(nextAt);
     expect(turn.mock.calls.map(([{ access }]) => access)).toEqual(['ask']);
+    expect(
+      (await tab.until('thread', (e) => e.thread.id === thread.id && Boolean(e.thread.codexSettledAt))).thread
+        .codexSettledAt,
+    ).toBeLessThan(nextAt);
   } finally {
     release();
   }
-  await tab.status(thread.id, 'done');
-  expect(turn.mock.calls.map(([{ text, access }]) => [text, access])).toEqual([
-    ['first', 'ask'],
-    ['next', 'full'],
-    ['last', 'ask'],
+  expect((await tab.until('thread', (e) => e.thread.codexSettledAt === nextAt)).thread).toMatchObject({
+    status: 'working',
+    access: 'full',
+    codexStandard: true,
+  });
+  expect(await tab.status(thread.id, 'done')).toMatchObject({
+    access: 'ask',
+    codexStandard: false,
+    codexSettledAt: lastAt,
+  });
+  expect(turn.mock.calls.map(([{ text, access, codexStandard }]) => [text, access, codexStandard])).toEqual([
+    ['first', 'ask', false],
+    ['next', 'full', true],
+    ['last', 'ask', false],
   ]);
 });
 
@@ -3650,6 +3670,9 @@ test.each(['stop', 'delete'])('Codex %s rejects replies until the running turn e
   await serve([], undefined, { codexTurn: turn });
   const tab = await connect();
   const thread = await startThread('first prompt', CODEX_START);
+  const queued = await say(thread, 'queued prompt', { ...CODEX_MESSAGE, access: 'full' });
+  expect(queued.status).toBe(200);
+  const { at } = (await queued.json()) as { at: number };
   const res = post(`/api/threads/${thread.id}/${action}`);
   await aborted;
   expect(allThreads().map((row) => row.id)).toEqual([thread.id]);
@@ -3660,9 +3683,13 @@ test.each(['stop', 'delete'])('Codex %s rejects replies until the running turn e
   if (action === 'delete') {
     expect(allThreads()).toEqual([]);
   } else {
-    await tab.status(thread.id, 'done');
+    expect(await tab.status(thread.id, 'done')).toMatchObject({ access: 'ask', codexSettledAt: at });
     await tab.open(thread.id);
-    expect(tab.screen(thread.id)).toEqual(['message: first prompt', 'notice: Stopped.']);
+    expect(tab.screen(thread.id)).toEqual([
+      'message: first prompt',
+      'message: queued prompt',
+      'notice: Stopped. 1 queued message was not sent. Send again to continue.',
+    ]);
   }
 });
 

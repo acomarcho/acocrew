@@ -258,7 +258,7 @@ export function AutomationEditor({ channel, automation, title, onDone, onCancel 
         onChange={setBox}
         sendLabel={automation ? 'Save' : 'Schedule'}
         settings={settings}
-        onSettings={setSettings}
+        onSettings={(patch) => setSettings((previous) => ({ ...previous, ...patch }))}
         commands={commands}
         onSend={async ({ text }) => {
           if (!schedule.days.length) throw new Error('Pick at least one day.');

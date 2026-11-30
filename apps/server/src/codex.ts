@@ -21,6 +21,7 @@ export type CodexTurn = (params: {
   effort: string;
   access: Access;
   fast?: boolean;
+  codexStandard?: boolean;
   signal: AbortSignal;
   onStarted?: () => void;
   onSession: (id: string | null, pendingRollout?: string) => void;
@@ -234,6 +235,7 @@ export function createCodexTurn(binary: string): CodexTurn {
     effort,
     access,
     fast,
+    codexStandard,
     signal,
     onStarted,
     onSession,
@@ -760,7 +762,7 @@ export function createCodexTurn(binary: string): CodexTurn {
               ],
               effort: turnEffort || undefined,
               model: sessionId !== null && pickedModel !== opened.model ? pickedModel : undefined,
-              serviceTierForTurn: fast ? 'priority' : 'default',
+              serviceTierForTurn: fast ? 'priority' : codexStandard ? 'default' : undefined,
               approvalPolicy,
               sandboxPolicy,
             },

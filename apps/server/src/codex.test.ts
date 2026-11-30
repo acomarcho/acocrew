@@ -194,7 +194,6 @@ test('uses the local Codex home and proxy, then saves the native ID, text and to
     ephemeral: false,
   });
   expect(method(wire, 'turn/start')?.params).toEqual({
-    serviceTierForTurn: 'default',
     threadId,
     input: [{ type: 'text', text: 'hello', text_elements: [] }],
     effort: 'high',
@@ -327,6 +326,12 @@ test('resumes the same native thread using a fresh child and never reuses transc
   expect(messages(f.updates).at(-1)?.item.id).not.toEqual(first?.id);
   expect(new Set(wire.flatMap((line) => (line.pid ? [line.pid] : []))).size).toBe(2);
   expectExited(wire);
+});
+
+test('only an explicit Standard choice overrides the native tier with default', async () => {
+  const f = await fixture('normal');
+  await expect(f.call({ fast: false, codexStandard: true })).resolves.toBe('completed');
+  expect(method(await f.wire(), 'turn/start')?.params).toHaveProperty('serviceTierForTurn', 'default');
 });
 
 test('looks up a mentioned skill in the running checkout and sends its native path', async () => {

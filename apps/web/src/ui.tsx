@@ -593,9 +593,11 @@ export function newThreadSettings(draft: Draft, codexModels: Model[]): Settings 
     access: picked?.access ?? 'ask',
     context: '200k',
     fast: Boolean(model?.fast && picked?.fast),
+    ...(picked?.codexStandard && { codexStandard: true }),
   };
 }
 
+const NATIVE_SPEED = { id: 'native', name: 'Native speed', hint: 'Use Codex’s configured speed' };
 const SPEEDS = [
   { id: 'off', name: 'Standard', hint: 'Normal speed and price' },
   { id: 'on', name: 'Fast', hint: 'Quicker answers, costs more' },
@@ -611,7 +613,7 @@ type ComposerProps = {
   onChange: (change: (value: Box) => Box) => void;
   settings: Settings;
   // Without this, settings are fixed for the life of the thread.
-  onSettings?: (settings: Settings) => void;
+  onSettings?: (settings: Partial<Settings>) => void;
   agent?: Thread['agent'];
   blocked?: boolean;
   onSend: (message: Box) => Promise<unknown>;
@@ -864,7 +866,7 @@ export function Composer({
               const effort = codex
                 ? codexEffort(picked, settings.effort)
                 : nearestEffort(picked.efforts, settings.effort);
-              onSettings({ ...settings, model: id, effort, fast: picked.fast && settings.fast });
+              onSettings({ model: id, effort, ...(!picked.fast && settings.fast && { fast: false }) });
             }}
           />
         )}
@@ -875,7 +877,7 @@ export function Composer({
             icon={<Brain size={14} />}
             value={!codex && model ? nearestEffort(model.efforts, settings.effort) : settings.effort}
             options={codex ? [DEFAULT_EFFORT, ...efforts] : efforts}
-            onChange={(effort) => onSettings({ ...settings, effort })}
+            onChange={(effort) => onSettings({ effort })}
             menuClass="-left-20 sm:left-0"
             labelClass={ICON_ON_PHONE}
           />
@@ -885,17 +887,17 @@ export function Composer({
             icon={<Layers size={14} />}
             value={settings.context}
             options={CONTEXTS}
-            onChange={(context) => onSettings({ ...settings, context })}
+            onChange={(context) => onSettings({ context })}
             menuClass="-left-28 sm:left-0"
             labelClass={ICON_ON_PHONE}
           />
         )}
-        {onSettings && model?.fast && (
+        {onSettings && (codex ? model : model?.fast) && (
           <Picker
             icon={<Zap size={14} className={settings.fast ? 'text-primary' : ''} />}
-            value={settings.fast ? 'on' : 'off'}
-            options={SPEEDS}
-            onChange={(speed) => onSettings({ ...settings, fast: speed === 'on' })}
+            value={settings.fast ? 'on' : codex && !settings.codexStandard ? 'native' : 'off'}
+            options={codex ? [NATIVE_SPEED, ...SPEEDS.filter((speed) => speed.id !== 'on' || model?.fast)] : SPEEDS}
+            onChange={(speed) => onSettings({ fast: speed === 'on', ...(codex && { codexStandard: speed === 'off' }) })}
             menuClass="-left-36 sm:left-0"
             labelClass="hidden"
           />
@@ -905,8 +907,8 @@ export function Composer({
             icon={<ShieldCheck size={14} />}
             value={settings.access}
             options={codex ? CODEX_ACCESS : ACCESS}
-            onChange={(access) => onSettings({ ...settings, access: access as Access })}
-            menuClass={codex && !model?.fast ? '-left-28 sm:left-0' : '-left-40 sm:left-0'}
+            onChange={(access) => onSettings({ access: access as Access })}
+            menuClass={codex && !model ? '-left-28 sm:left-0' : '-left-40 sm:left-0'}
             labelClass={ICON_ON_PHONE}
           />
         )}
@@ -1086,8 +1088,11 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
         onChange={(change) => edit(change(draftOf(draftId)))}
         settings={settings}
         onSettings={(settings) => {
-          const { model, access, effort, fast } = settings;
-          edit(codex ? { codexSettings: { model, access, effort, fast } } : { settings });
+          edit(
+            codex
+              ? { codexSettings: { ...draft.codexSettings, ...settings } }
+              : { settings: { ...draft.settings, ...settings } },
+          );
         }}
         commands={commands}
         onSend={async (message) => {

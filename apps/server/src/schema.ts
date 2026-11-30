@@ -112,6 +112,8 @@ export const threads = sqliteTable('threads', {
   effort: text('effort').notNull(),
   context: text('context').notNull().default('1m'),
   fast: integer('fast', { mode: 'boolean' }).notNull().default(false),
+  codexStandard: integer('codex_standard', { mode: 'boolean' }).notNull().default(false),
+  codexSettledAt: integer('codex_settled_at').notNull().default(0),
   access: text('access').$type<Access>().notNull().default('full'),
   status: text('status').$type<Status>().notNull(),
   // The worktree this thread works in. Null when it works right in the repository folder.

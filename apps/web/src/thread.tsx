@@ -506,18 +506,17 @@ function Reply({
 }) {
   const codex = thread.agent === 'codex';
   const idle = thread.status === 'done' || thread.status === 'failed';
-  const commands = useCommands(new URLSearchParams({ thread: thread.id }).toString(), codex && idle);
+  const offered = useCommands(new URLSearchParams({ thread: thread.id }).toString(), codex && idle);
+  const commands = codex && !idle ? offered.filter((command) => command.trigger === '$') : offered;
   // What this person typed and has not sent yet. Of the settings it holds only what they changed. The rest
   // follows the thread, so a teammate's change shows up here and is not undone by the next reply.
   const draft = useDraft(thread.id);
-  const { model, effort, context, fast, access } = thread;
-  const settings: Settings = { model, effort, context, fast, access, ...draft.settings };
-  // A Codex reply can be queued. Keep the selected settings until the server actually applies them.
-  const settled =
-    draft.settings && Object.entries(draft.settings).every(([key, value]) => thread[key as keyof Settings] === value);
-  useEffect(() => {
-    if (codex && settled && Object.keys(draft.settings ?? {}).length) editDraft(thread.id, { settings: {} });
-  }, [codex, settled, draft.settings, thread.id]);
+  const { model, effort, context, fast, access, codexStandard, codexSettledAt = 0 } = thread;
+  const [submitted, setSubmitted] = useState<{ at: number; settings: Partial<Settings> }>();
+  // Submitted choices fill in while that reply is queued. Unsent picks are separate and always win.
+  const queued = submitted && codexSettledAt < submitted.at ? submitted.settings : undefined;
+  const picked = { ...queued, ...draft.settings };
+  const settings: Settings = { model, effort, context, fast, access, ...(codex && { codexStandard }), ...picked };
   const optionsOnly = questions?.allowText === false;
   return (
     <Composer
@@ -535,8 +534,12 @@ function Reply({
       onChange={(change) => editDraft(thread.id, change(draftOf(thread.id)))}
       settings={settings}
       onSettings={(next) => {
-        const changed = Object.entries(next).filter(([key, value]) => thread[key as keyof Settings] !== value);
-        editDraft(thread.id, { settings: Object.fromEntries(changed) });
+        const edits = { ...draftOf(thread.id).settings, ...next };
+        // An explicit Codex pick can match the active turn and still differ from the next queued turn.
+        const changed = codex
+          ? edits
+          : Object.fromEntries(Object.entries(edits).filter(([key, value]) => thread[key as keyof Settings] !== value));
+        editDraft(thread.id, { settings: changed });
       }}
       commands={commands}
       canSendEmpty={questions?.canSend}
@@ -546,8 +549,9 @@ function Reply({
         onSend();
         // While the agent has a question open, the message box answers it.
         if (questions) return questions.send(message.text);
-        await sendMessage(thread.id, { ...message, ...settings });
-        if (!codex) editDraft(thread.id, { settings: {} });
+        const { at } = await sendMessage(thread.id, { ...message, ...settings });
+        if (codex && at !== undefined) setSubmitted({ at, settings: picked });
+        if (!codex || draftOf(thread.id).settings === draft.settings) editDraft(thread.id, { settings: {} });
       }}
       onStop={active ? () => void stopThread(thread.id).catch(() => {}) : undefined}
     />

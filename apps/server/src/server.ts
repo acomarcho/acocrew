@@ -129,7 +129,7 @@ const refuse = (c: Context, err: unknown) => c.json({ error: err instanceof Erro
 // right now is for the caller to ask (see `unoffered`).
 function readMessage(body: Partial<NewMessage>, store: Images, attached: Files, codex = false): NewMessage | null {
   const text = typeof body.text === 'string' ? body.text.trim() : '';
-  const { images = [], files = [], model, effort, context, fast, access } = body;
+  const { images = [], files = [], model, effort, context, fast, access, codexStandard = false } = body;
   const known = (list: { id: string }[], id?: string) => list.some((option) => option.id === id);
   const usable =
     Array.isArray(images) &&
@@ -140,10 +140,21 @@ function readMessage(body: Partial<NewMessage>, store: Images, attached: Files, 
     (codex ? typeof effort === 'string' && effort.length <= 64 : known(EFFORTS, effort)) &&
     known(CONTEXTS, context) &&
     typeof fast === 'boolean' &&
+    (!codex || (typeof codexStandard === 'boolean' && !(fast && codexStandard))) &&
     known(ACCESS, access) &&
     typeof model === 'string';
   if (!usable) return null;
-  return { text, images, files, model: model!, effort: effort!, context: context!, fast, access: access! };
+  return {
+    text,
+    images,
+    files,
+    model: model!,
+    effort: effort!,
+    context: context!,
+    fast,
+    access: access!,
+    ...(codex && { codexStandard }),
+  };
 }
 
 // Who sees a thread or an automation, or null if the value is not one of the choices.
@@ -208,6 +219,7 @@ export async function createApp({
       thread.model !== message.model ||
       thread.effort !== message.effort ||
       thread.fast !== message.fast ||
+      Boolean(thread.codexStandard) !== Boolean(message.codexStandard) ||
       thread.access !== message.access
     )
       return 'Send a normal message to change settings before running a Codex command.';
@@ -531,6 +543,7 @@ export async function createApp({
       effort: message.effort,
       context: message.context,
       fast: message.fast,
+      codexStandard: message.codexStandard,
       access: message.access,
       status: 'working' as const,
       createdBy: userId,
@@ -771,8 +784,8 @@ export async function createApp({
       const stopping = runner.codexStopReason(thread.id);
       if (stopping) return c.json({ error: stopping }, 409);
     }
-    runner.send(thread.id, message, userId);
-    return c.json({ ok: true });
+    const at = runner.send(thread.id, message, userId);
+    return c.json({ ok: true, ...(agent === 'codex' && { at }) });
   });
 
   // Some things about a thread are for whoever started it to decide: who sees it (whether it is private or public,

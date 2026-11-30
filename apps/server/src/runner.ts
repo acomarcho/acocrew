@@ -80,7 +80,8 @@ type Session = {
 
 // One queue per Codex thread. Each turn gets its own child; its teardown must finish before the next turn.
 type CodexSession = {
-  input: NewMessage[];
+  input: (NewMessage & { at: number })[];
+  acceptedAt: number;
   abort: AbortController;
   run: Promise<void>;
   live: Map<string, Item>;
@@ -245,10 +246,12 @@ export function createRunner(
 
   // Tools that never finished are marked failed, and `closing` says why.
   function cutShort(threadId: string, closing: (wasOpen: boolean) => Item | false) {
-    const open = loadItems(db, threadId).filter((item) => item.kind === 'tool' && !item.done) as Tool[];
+    const items = loadItems(db, threadId);
+    const open = items.filter((item) => item.kind === 'tool' && !item.done) as Tool[];
     for (const item of open) addItem(threadId, { ...item, done: true, failed: true, endAt: nextAt() });
     const last = closing(open.length > 0);
     if (last) addItem(threadId, last);
+    return items;
   }
 
   const note = (kind: 'error' | 'notice', text: string): Item => ({ id: randomUUID(), kind, text, at: nextAt() });
@@ -472,7 +475,17 @@ export function createRunner(
     const { signal } = session.abort;
     try {
       while (!signal.aborted && session.input.length) {
-        const { text, images: imageIds, files: fileIds, model, effort, access, fast } = session.input.shift()!;
+        const {
+          at,
+          text,
+          images: imageIds,
+          files: fileIds,
+          model,
+          effort,
+          access,
+          fast,
+          codexStandard,
+        } = session.input.shift()!;
         const { path, repo, sessionId, pendingRollout, previousModel, previousEffort } = folderAndSession(threadId);
         const cwd = path ?? repo;
         const command = parseCodexCommand(text);
@@ -483,7 +496,11 @@ export function createRunner(
           if (started || signal.aborted) return;
           started = true;
           session.since = Date.now();
-          setThread(threadId, command ? { status: 'working' } : { model, effort, access, fast, status: 'working' });
+          setThread(threadId, {
+            status: 'working',
+            codexSettledAt: at,
+            ...(!command && { model, effort, access, fast, codexStandard: codexStandard ?? false }),
+          });
         };
         const result = await runTurn({
           cwd,
@@ -497,6 +514,7 @@ export function createRunner(
           effort,
           access,
           fast,
+          codexStandard,
           signal,
           onStarted: applySettings,
           onSession(id, pendingRollout) {
@@ -550,7 +568,7 @@ export function createRunner(
       }
       if (!signal.aborted) {
         session.since = null;
-        setThread(threadId, { status: 'done' });
+        setThread(threadId, { status: 'done', codexSettledAt: session.acceptedAt });
       }
     } catch (err) {
       if (err instanceof CodexTeardownError) session.teardownError = err;
@@ -558,7 +576,7 @@ export function createRunner(
       session.since = null;
       savePartial(threadId, session);
       cutShort(threadId, () => note('error', `${err instanceof Error ? err.message : String(err)}${dropped(session)}`));
-      setThread(threadId, { status: 'failed' });
+      setThread(threadId, { status: 'failed', codexSettledAt: session.acceptedAt });
     } finally {
       for (const { resolve } of session.asks.values()) resolve(null);
       session.asks.clear();
@@ -573,20 +591,22 @@ export function createRunner(
       : '';
   }
 
-  function sendCodex(threadId: string, message: NewMessage) {
+  function sendCodex(threadId: string, message: NewMessage & { at: number }) {
     const current = codexSessions.get(threadId);
     if (current) {
       current.input.push(message);
+      current.acceptedAt = message.at;
       setThread(threadId, {});
       return;
     }
     if (!codex) {
       addItem(threadId, note('error', 'Codex is not configured on this server.'));
-      setThread(threadId, { status: 'failed' });
+      setThread(threadId, { status: 'failed', codexSettledAt: message.at });
       return;
     }
     const session: CodexSession = {
       input: [message],
+      acceptedAt: message.at,
       abort: new AbortController(),
       run: Promise.resolve(),
       live: new Map(),
@@ -611,14 +631,14 @@ export function createRunner(
       session.since = null;
       savePartial(threadId, session);
       cutShort(threadId, () => note('error', err instanceof Error ? err.message : String(err)));
-      setThread(threadId, { status: 'failed' });
+      setThread(threadId, { status: 'failed', codexSettledAt: session.acceptedAt });
       throw err;
     }
     codexSessions.delete(threadId);
     if (!showNotice) return;
     savePartial(threadId, session);
     cutShort(threadId, () => note('notice', `Stopped.${dropped(session)}`));
-    setThread(threadId, { status: 'done' });
+    setThread(threadId, { status: 'done', codexSettledAt: session.acceptedAt });
   }
 
   // Asks Claude itself, so the list follows Claude's own rules: which folders skills come from, which one wins
@@ -648,7 +668,7 @@ export function createRunner(
   // counts: nobody can give it any more.
   for (const { id, status, agent } of db.select(threadCols).from(threads).where(ne(threads.status, 'done')).all()) {
     const interrupted = status !== 'failed';
-    cutShort(
+    const items = cutShort(
       id,
       (wasOpen) =>
         (interrupted || wasOpen) &&
@@ -657,7 +677,11 @@ export function createRunner(
           `The server restarted while ${agent === 'codex' ? 'Codex' : 'Claude'} was busy. Send a message to continue.`,
         ),
     );
-    if (interrupted) setThread(id, { status: 'failed' });
+    if (interrupted) {
+      const last =
+        agent === 'codex' ? items.findLast((item) => item.kind === 'message' && item.by === 'user') : undefined;
+      setThread(id, { status: 'failed', codexSettledAt: last?.at });
+    }
   }
 
   // Threads from before branches were kept, and threads that were on no branch.
@@ -681,8 +705,8 @@ export function createRunner(
     // Saves the user's message and hands it to Claude. If Claude is busy, it picks the message up when it can.
     send(threadId: string, message: NewMessage, userId: string) {
       const { text, images: imageIds, files: fileIds, model, effort, context, fast, access } = message;
-      const { agent, people } = db
-        .select({ agent: threads.agent, people: threads.people })
+      const { agent, people, settledAt } = db
+        .select({ agent: threads.agent, people: threads.people, settledAt: threads.codexSettledAt })
         .from(threads)
         .where(eq(threads.id, threadId))
         .get()!;
@@ -695,12 +719,14 @@ export function createRunner(
         images: imageIds,
         files: fileIds,
       } as const;
-      addItem(threadId, { ...item, at: nextAt() });
+      // An accepted reply has one position in both the chat and the Codex queue.
+      const at = nextAt(settledAt);
+      addItem(threadId, { ...item, at });
       if (!people.includes(userId)) people.push(userId);
       if (agent === 'codex') {
         setThread(threadId, { people }, false);
-        sendCodex(threadId, message);
-        return;
+        sendCodex(threadId, { ...message, at });
+        return at;
       }
       db.update(threads).set({ model, effort, context, fast, access, people }).where(eq(threads.id, threadId)).run();
       try {

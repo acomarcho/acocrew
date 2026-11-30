@@ -37,6 +37,9 @@ export type Thread = {
   effort: string;
   context: string;
   fast: boolean;
+  codexStandard?: boolean;
+  // User message timestamp through which Codex has started or dropped every queued reply.
+  codexSettledAt?: number;
   access: Access;
   status: Status;
   // The worktree this thread works in. Null when it works right in the repository folder.
@@ -339,6 +342,8 @@ export type NewMessage = {
   effort: string;
   context: string;
   fast: boolean;
+  // With Fast off, Codex inherits its native tier unless Standard was explicitly picked.
+  codexStandard?: boolean;
   access: Access;
 };
 // `from`: the thread gets its own new worktree, on a new branch that starts from this branch.

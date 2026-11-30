@@ -40,6 +40,8 @@ export const threadCols = {
   effort: threads.effort,
   context: threads.context,
   fast: threads.fast,
+  codexStandard: threads.codexStandard,
+  codexSettledAt: threads.codexSettledAt,
   access: threads.access,
   status: threads.status,
   path: threads.path,
