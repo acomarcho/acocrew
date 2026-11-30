@@ -512,7 +512,7 @@ function Reply({
   // follows the thread, so a teammate's change shows up here and is not undone by the next reply.
   const draft = useDraft(thread.id);
   const { model, effort, context, fast, access, codexStandard, codexSettledAt = 0 } = thread;
-  const [submitted, setSubmitted] = useState<{ at: number; settings: Partial<Settings> }>();
+  const submitted = draft.codexSubmitted;
   // Submitted choices fill in while that reply is queued. Unsent picks are separate and always win.
   const queued = submitted && codexSettledAt < submitted.at ? submitted.settings : undefined;
   const picked = { ...queued, ...draft.settings };
@@ -550,8 +550,10 @@ function Reply({
         // While the agent has a question open, the message box answers it.
         if (questions) return questions.send(message.text);
         const { at } = await sendMessage(thread.id, { ...message, ...settings });
-        if (codex && at !== undefined) setSubmitted({ at, settings: picked });
-        if (!codex || draftOf(thread.id).settings === draft.settings) editDraft(thread.id, { settings: {} });
+        editDraft(thread.id, {
+          ...(codex && at !== undefined && { codexSubmitted: { at, settings: picked } }),
+          ...((!codex || draftOf(thread.id).settings === draft.settings) && { settings: {} }),
+        });
       }}
       onStop={active ? () => void stopThread(thread.id).catch(() => {}) : undefined}
     />
