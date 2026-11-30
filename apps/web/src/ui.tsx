@@ -866,7 +866,7 @@ export function Composer({
               const effort = codex
                 ? codexEffort(picked, settings.effort)
                 : nearestEffort(picked.efforts, settings.effort);
-              onSettings({ model: id, effort, ...(!picked.fast && settings.fast && { fast: false }) });
+              onSettings({ model: id, effort, ...(!picked.fast && (codex || settings.fast) && { fast: false }) });
             }}
           />
         )}

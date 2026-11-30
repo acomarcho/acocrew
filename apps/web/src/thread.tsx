@@ -518,6 +518,8 @@ function Reply({
   const picked = { ...queued, ...draft.settings };
   const settings: Settings = { model, effort, context, fast, access, ...(codex && { codexStandard }), ...picked };
   const optionsOnly = questions?.allowText === false;
+  const answeringCodex = codex && Boolean(questions);
+  const [answerText, setAnswerText] = useState('');
   return (
     <Composer
       placeholder={
@@ -530,8 +532,11 @@ function Reply({
             : 'Reply in thread'
       }
       agent={thread.agent}
-      value={draft}
-      onChange={(change) => editDraft(thread.id, change(draftOf(thread.id)))}
+      value={answeringCodex ? { text: answerText, images: [], files: [] } : draft}
+      onChange={(change) => {
+        if (answeringCodex) setAnswerText((text) => change({ text, images: [], files: [] }).text);
+        else editDraft(thread.id, change(draftOf(thread.id)));
+      }}
       settings={settings}
       onSettings={(next) => {
         const edits = { ...draftOf(thread.id).settings, ...next };
@@ -705,7 +710,13 @@ export function ThreadView({ thread, channel }: { thread: Thread; channel: Chann
           </div>
           {to === 'people' && <ChatBox thread={thread} />}
           {to === 'claude' && (
-            <Reply thread={thread} questions={questions} active={active} onSend={() => (stick.current = true)} />
+            <Reply
+              key={agent === 'codex' ? questions?.key : undefined}
+              thread={thread}
+              questions={questions}
+              active={active}
+              onSend={() => (stick.current = true)}
+            />
           )}
         </div>
       </div>

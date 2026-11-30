@@ -111,6 +111,7 @@ export function useQuestions(tool: Tool | undefined, reply: Reply) {
 
   return {
     question,
+    key: `${tool.id}:${state.index}`,
     position: `${state.index + 1}/${questions.length}`,
     picked: state.picked,
     // Clicking a choice. With one allowed it is the answer right away, except on the last question, where

@@ -251,6 +251,7 @@ export function createCodexTurn(binary: string): CodexTurn {
     }
     if (signal.aborted) return 'interrupted';
     const command = parseCodexCommand(text);
+    const serviceTier = fast ? 'priority' : codexStandard ? 'default' : undefined;
     if (command?.kind === 'compact' && sessionId === null) {
       throw new Error('Send a message before compacting this thread.');
     }
@@ -705,6 +706,8 @@ export function createCodexTurn(binary: string): CodexTurn {
           : undefined,
         // Resume natively first, so the saved provider and history are not replaced.
         model: sessionId === null ? pickedModel : undefined,
+        // Native slash methods have no tier field; set it on the thread opened for that command.
+        serviceTier: command ? serviceTier : undefined,
         approvalPolicy,
         approvalsReviewer: 'user',
         sandbox,
@@ -762,7 +765,7 @@ export function createCodexTurn(binary: string): CodexTurn {
               ],
               effort: turnEffort || undefined,
               model: sessionId !== null && pickedModel !== opened.model ? pickedModel : undefined,
-              serviceTierForTurn: fast ? 'priority' : codexStandard ? 'default' : undefined,
+              serviceTierForTurn: serviceTier,
               approvalPolicy,
               sandboxPolicy,
             },

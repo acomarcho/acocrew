@@ -102,6 +102,7 @@ test('compact resumes an established thread and waits for an empty ack and the m
   await expect(f.call({ sessionId: threadId, text: '/compact', onStarted })).resolves.toBe('completed');
   const wire = await f.wire();
   expect(method(wire, 'thread/resume')?.params?.threadId).toBe(threadId);
+  expect(method(wire, 'thread/resume')?.params).not.toHaveProperty('serviceTier');
   expect(method(wire, 'thread/compact/start')?.params).toEqual({ threadId });
   expect(method(wire, 'turn/start')).toBeUndefined();
   expect(onStarted).toHaveBeenCalledOnce();
@@ -109,6 +110,18 @@ test('compact resumes an established thread and waits for an empty ack and the m
     { item: expect.objectContaining({ kind: 'notice', text: 'Context compacted.' }), save: true },
   ]);
   expectExited(wire);
+});
+
+test.each([
+  ['/compact', 'compact', { codexStandard: true }, 'default'],
+  ['/review', 'review', { fast: true }, 'priority'],
+])('%s applies explicit speed on the native resumed thread', async (text, scenario, settings, tier) => {
+  const f = await fixture(scenario);
+  await expect(f.call({ sessionId: threadId, text, ...settings })).resolves.toBe('completed');
+  const params = method(await f.wire(), 'thread/resume')?.params;
+  expect(params).toMatchObject({ threadId, serviceTier: tier });
+  expect(params).not.toHaveProperty('model');
+  expect(params).not.toHaveProperty('modelProvider');
 });
 
 test('compact needs native history and does not turn invalid commands into prompts', async () => {
