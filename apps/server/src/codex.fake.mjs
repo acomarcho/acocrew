@@ -63,6 +63,28 @@ if (scenario === 'boot-stop') setInterval(() => {}, 10_000);
 
 const commandMethod = 'item/commandExecution/requestApproval';
 const fileMethod = 'item/fileChange/requestApproval';
+const questionMethod = 'item/tool/requestUserInput';
+const questionRequest = {
+  itemId: 'q',
+  isBlocking: false,
+  autoResolutionMs: null,
+  questions: [
+    {
+      id: 'theme',
+      header: 'Color',
+      question: 'Which color?',
+      options: [{ label: 'Blue', description: 'A cool color' }],
+    },
+    {
+      id: 'accent',
+      header: 'Accent',
+      question: 'Which color?',
+      isOther: true,
+      options: [{ label: 'Red', description: '' }],
+    },
+    { id: 'note', header: 'Note', question: 'Any details?', options: null },
+  ],
+};
 const commandRequest = {
   itemId: command.id,
   startedAtMs: 1,
@@ -113,10 +135,25 @@ const sequence = [
   ['unknown', 'new/unknownRequest', {}],
   ['cancel', commandMethod, commandRequest],
 ];
+const questionSequence = [
+  [0, questionRequest],
+  ['timed', { ...questionRequest, autoResolutionMs: 1000 }],
+  ['secret', { ...questionRequest, questions: [{ ...questionRequest.questions[2], isSecret: true }] }],
+  ['duplicate', { ...questionRequest, questions: [questionRequest.questions[0], questionRequest.questions[0]] }],
+  ['malformed', { ...questionRequest, questions: [{ ...questionRequest.questions[0], options: ['Blue'] }] }],
+  ['other-thread', { ...questionRequest, threadId: 'old-thread' }],
+  ['other-turn', { ...questionRequest, turnId: 'old-turn' }],
+  ['wrong-tool', questionRequest],
+  ['missing-answer', questionRequest],
+  ['unknown-answer', questionRequest],
+  ['bad-choice', questionRequest],
+  ['skip', questionRequest],
+].map(([id, params]) => [id, questionMethod, params]);
+const reverseRequests = scenario === 'questions' ? questionSequence : sequence;
 let step = 0;
 function askNext() {
-  const next = sequence[step++];
-  if (!next) return send(complete('interrupted'));
+  const next = reverseRequests[step++];
+  if (!next) return send(complete(scenario === 'questions' ? 'completed' : 'interrupted'));
   const [id, method, params] = next;
   send({ id, ...event(method, params) });
 }
@@ -152,6 +189,33 @@ input.on('line', (line) => {
       if (scenario === 'shell-config') config.shell_environment_policy.include_only = [];
       return send(response(id, { config, origins: {} }));
     }
+    case 'model/list':
+      return send(
+        response(id, {
+          data: [
+            { model: 'proxy-default', isDefault: true, defaultReasoningEffort: 'medium' },
+            { model: 'legacy-model', defaultReasoningEffort: 'low' },
+          ],
+          nextCursor: null,
+        }),
+      );
+    case 'skills/list':
+      return send(
+        response(id, {
+          data: [
+            {
+              cwd: params.cwds[0],
+              skills: [
+                {
+                  name: 'fixture-skill',
+                  path: join(params.cwds[0], '.agents', 'skills', 'fixture-skill', 'SKILL.md'),
+                  enabled: true,
+                },
+              ],
+            },
+          ],
+        }),
+      );
     case 'thread/start':
     case 'thread/resume': {
       if (scenario === 'resume-error') return send({ id, error: { code: -32600, message: 'no rollout found' } });
@@ -190,14 +254,62 @@ input.on('line', (line) => {
         }),
       );
     }
+    case 'thread/compact/start': {
+      const ack = response(id);
+      const started = event('turn/started', { turn: turn('inProgress') });
+      const wrongTurn = event('turn/completed', { turn: { ...turn('failed'), id: 'old-turn' } });
+      if (scenario === 'compact-stop') return void setTimeout(() => send(ack, wrongTurn, started), 150);
+      // The empty acknowledgment can arrive after notification lines in the same read.
+      return send(wrongTurn, started, complete('completed'), ack);
+    }
+    case 'review/start': {
+      appendFileSync(join(codexHome, `${threadId}.jsonl`), 'review\n');
+      const ack = response(id, { turn: turn('inProgress'), reviewThreadId: threadId });
+      const started = event('turn/started', { turn: { ...turn('inProgress'), id: 'internal-review-turn' } });
+      if (scenario === 'review-stop') {
+        send(ack);
+        return void setTimeout(() => send(started), 150);
+      }
+      const result = { ...agent, text: 'No review findings.' };
+      const exitReview = { type: 'exitedReviewMode', id: 'review-1', review: result.text };
+      return send(
+        started,
+        event('turn/completed', { turn: { ...turn('failed'), id: 'internal-review-turn' } }),
+        event('item/completed', itemEvent(exitReview, true)),
+        ...(scenario === 'review-result-fallback' ? [] : [event('item/completed', itemEvent(result, true))]),
+        complete('completed'),
+        ack,
+      );
+    }
     case 'turn/start': {
       if (scenario === 'stubborn') return;
       if (scenario === 'reject-start') return send({ id, error: { code: -32602, message: 'Turn rejected.' } });
       // App Server writes native history after it accepts the first input, not at thread/start.
       appendFileSync(join(codexHome, `${threadId}.jsonl`), 'turn\n');
       const ack = response(id, { turn: turn('inProgress') });
+      if (scenario === 'attachments') {
+        const content = params.input.map((part) => {
+          if (part.type !== 'localImage') return part;
+          readFileSync(part.path); // The child reads paths directly; they need not be in its cwd.
+          return { ...part, detail: null };
+        });
+        const user = { type: 'userMessage', id: 'user-1', content };
+        return send(ack, event('item/completed', itemEvent(user, true)), complete('completed', [user]));
+      }
       if (scenario === 'late-stop-confirmation') return send(ack);
       if (scenario === 'early-stop') return void setTimeout(() => send(ack), 150);
+      if (scenario === 'questions') {
+        askNext();
+        return send(ack);
+      }
+      if (scenario === 'late-question' || scenario === 'stop-question' || scenario === 'question-card') {
+        const question = { id: 'card', ...event(questionMethod, questionRequest) };
+        send(ack, question);
+        if (scenario === 'late-question') {
+          send(event('serverRequest/resolved', { requestId: 'card' }), question, complete('completed'));
+        }
+        return;
+      }
       if (scenario === 'late-approval' || scenario === 'stop-approval') {
         send(ack, { id: 'late', ...event(commandMethod, commandRequest) });
         if (scenario === 'late-approval')
@@ -221,6 +333,44 @@ input.on('line', (line) => {
         send({ id: 'approve', ...event(commandMethod, commandRequest) }, ack);
         step++;
         return;
+      }
+      if (scenario === 'context-plan') {
+        const breakdown = (inputTokens, outputTokens) => ({
+          inputTokens,
+          outputTokens,
+          cachedInputTokens: 0,
+          cacheWriteInputTokens: 0,
+          reasoningOutputTokens: 0,
+          totalTokens: inputTokens + outputTokens,
+        });
+        const usage = (last, modelContextWindow, routing = {}) =>
+          event('thread/tokenUsage/updated', {
+            tokenUsage: { last, total: breakdown(480_000, 20_000), modelContextWindow },
+            ...routing,
+          });
+        const plan = (steps, routing = {}) =>
+          event('turn/plan/updated', { explanation: null, plan: steps, ...routing });
+        const inspect = { step: 'Inspect the code', status: 'pending' };
+        const verify = { step: 'Verify the change', status: 'pending' };
+        return send(
+          usage(breakdown(23_000, 1_000), 272_000),
+          plan([inspect, verify]),
+          ack,
+          usage(breakdown(88_000, 500), 272_000, { threadId: 'old-thread' }),
+          plan([], { turnId: 'old-turn' }),
+          usage({ totalTokens: -1 }, 272_000),
+          plan([{ ...inspect, status: 'unexpected' }]),
+          usage(breakdown(0, 0), null),
+          plan([]),
+          usage(breakdown(8_400, 600), 272_000),
+          plan([
+            { ...inspect, status: 'completed' },
+            { ...verify, status: 'inProgress' },
+          ]),
+          complete('completed'),
+          usage(breakdown(90_000, 1_000), 272_000),
+          plan([]),
+        );
       }
       if (scenario === 'late-output') {
         send(ack, complete('completed'));
@@ -247,6 +397,9 @@ input.on('line', (line) => {
       );
     }
     case 'turn/interrupt':
+      if (scenario === 'review-stop' && params.turnId !== 'internal-review-turn') {
+        return send({ id, error: { code: -32600, message: 'Wrong active review turn ID.' } });
+      }
       if (scenario === 'late-stop-confirmation') {
         input.once('close', () =>
           send(
@@ -262,6 +415,7 @@ input.on('line', (line) => {
         complete('interrupted'),
       );
     default:
-      if (scenario === 'approvals' && id === sequence[step - 1]?.[0]) askNext();
+      if ((scenario === 'approvals' || scenario === 'questions') && id === reverseRequests[step - 1]?.[0]) askNext();
+      if (scenario === 'question-card' && id === 'card') send(complete('completed'));
   }
 });

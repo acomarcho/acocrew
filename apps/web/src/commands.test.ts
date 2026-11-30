@@ -1,6 +1,6 @@
 import type { Command } from '@acocrew/shared';
 import { expect, test } from 'vite-plus/test';
-import { suggest } from './commands';
+import { commandText, suggest } from './commands';
 
 // The names a real Claude gave for a repository with skills of its own, as the server passes them on.
 const some = (skill: boolean, names: string[]): Command[] =>
@@ -64,4 +64,23 @@ test('nothing is suggested for a path, a link, a fraction or a name nobody has',
     '',
   ])
     expect(typed(text), text).toBeNull();
+});
+
+const CODEX: Command[] = [
+  { name: 'code-review', description: '', hint: '', skill: true, trigger: '$' },
+  { name: 'review', description: '', hint: '', skill: true, trigger: '$' },
+  { name: 'review', description: '', hint: '', skill: false, trigger: '/' },
+  { name: 'compact', description: '', hint: '', skill: false },
+];
+
+test('dollar skills can match in the middle of a prompt, with prefix matches first', () => {
+  const found = suggest(CODEX, 'please $RE the changes', 10);
+  expect(found?.start).toBe(7);
+  expect(found?.items.map(commandText)).toEqual(['$review', '$code-review']);
+  expect(suggest(CODEX, 'price$re', 8)).toBeNull();
+});
+
+test('slash commands are separate from dollar skills and still go at the start', () => {
+  expect(suggest(CODEX, '/', 1)?.items.map(commandText)).toEqual(['/review', '/compact']);
+  expect(suggest(CODEX, 'use /re', 7)).toBeNull();
 });

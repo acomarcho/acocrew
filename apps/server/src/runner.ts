@@ -20,6 +20,8 @@ import type {
 import { eq, isNull, ne } from 'drizzle-orm';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { parseCodexCommand } from './codex-commands.ts';
 import { CodexTeardownError, type CodexTurn } from './codex.ts';
 import { loadItems, saveItem, threadCols, type Db, type StoredThread } from './db.ts';
 import { branchOf } from './git.ts';
@@ -82,7 +84,7 @@ type CodexSession = {
   abort: AbortController;
   run: Promise<void>;
   live: Map<string, Item>;
-  asks: Session['asks'];
+  asks: Map<string, { resolve: (answer: Answer | null) => void; question: boolean }>;
   since: number | null;
   teardownError?: CodexTeardownError;
 };
@@ -185,11 +187,21 @@ export function createRunner(
         repo: channels.path,
         sessionId: threads.sessionId,
         pendingRollout: threads.codexPendingRollout,
+        previousModel: threads.model,
+        previousEffort: threads.effort,
       })
       .from(threads)
       .innerJoin(channels, eq(channels.id, threads.channelId))
       .where(eq(threads.id, threadId))
       .get()!;
+
+  // Both agents get non-image files in their working folder, with relative paths in the prompt.
+  function withAttachedFiles(folder: string, text: string, ids: string[]) {
+    if (!ids.length) return text;
+    const paths = files.copyTo(folder, ids);
+    const listed = ['Attached files:', ...paths.map((path) => `- ${path}`)].join('\n');
+    return text ? `${text}\n\n${listed}` : listed;
+  }
 
   function addItem(threadId: string, item: Item) {
     saveItem(db, threadId, item);
@@ -444,10 +456,11 @@ export function createRunner(
   }
 
   function answerCodex(threadId: string, session: CodexSession, itemId: string, answer: Answer | null) {
-    const resolve = session.asks.get(itemId);
-    if (!resolve) return false;
+    const waiting = session.asks.get(itemId);
+    if (!waiting || (answer?.decision === 'approve' && waiting.question !== (answer.answers !== undefined)))
+      return false;
     session.asks.delete(itemId);
-    resolve(answer);
+    waiting.resolve(answer);
     if (!session.asks.size) {
       session.since = Date.now();
       setThread(threadId, { status: 'working' });
@@ -459,22 +472,41 @@ export function createRunner(
     const { signal } = session.abort;
     try {
       while (!signal.aborted && session.input.length) {
-        const { text, model, effort, access } = session.input.shift()!;
-        const { path, repo, sessionId, pendingRollout } = folderAndSession(threadId);
+        const { text, images: imageIds, files: fileIds, model, effort, access, fast } = session.input.shift()!;
+        const { path, repo, sessionId, pendingRollout, previousModel, previousEffort } = folderAndSession(threadId);
+        const cwd = path ?? repo;
+        const command = parseCodexCommand(text);
+        const imagePaths = imageIds.map((id) => resolve(images.find(id)!.file));
+        // Queue settings with their message. They cannot change a turn that is already running or asking.
+        let started = false;
+        const applySettings = () => {
+          if (started || signal.aborted) return;
+          started = true;
+          session.since = Date.now();
+          setThread(threadId, command ? { status: 'working' } : { model, effort, access, fast, status: 'working' });
+        };
         const result = await runTurn({
-          cwd: path ?? repo,
+          cwd,
           sessionId,
           pendingRollout,
-          text,
+          previousModel,
+          previousEffort,
+          text: withAttachedFiles(cwd, text, fileIds),
+          imagePaths: imagePaths.length ? imagePaths : undefined,
           model,
           effort,
           access,
+          fast,
           signal,
+          onStarted: applySettings,
           onSession(id, pendingRollout) {
             db.update(threads)
               .set({ sessionId: id, codexPendingRollout: pendingRollout ?? null })
               .where(eq(threads.id, threadId))
               .run();
+          },
+          onContext(contextUsed, contextCapacity) {
+            if (!signal.aborted) setThread(threadId, { contextUsed, contextCapacity }, false);
           },
           onItem(item, save) {
             if (signal.aborted) return;
@@ -500,7 +532,7 @@ export function createRunner(
           onApproval(item) {
             if (signal.aborted) return Promise.resolve(null);
             return new Promise((resolve) => {
-              session.asks.set(item.id, resolve);
+              session.asks.set(item.id, { resolve, question: item.kind === 'tool' && !!item.questions?.length });
               session.since = null;
               addItem(threadId, item);
               setThread(threadId, { status: 'needs' });
@@ -513,6 +545,7 @@ export function createRunner(
           cutShort(threadId, () => note('notice', `Stopped.${dropped(session)}`));
           break;
         }
+        applySettings();
         void noteBranch(threadId);
       }
       if (!signal.aborted) {
@@ -527,7 +560,7 @@ export function createRunner(
       cutShort(threadId, () => note('error', `${err instanceof Error ? err.message : String(err)}${dropped(session)}`));
       setThread(threadId, { status: 'failed' });
     } finally {
-      for (const resolve of session.asks.values()) resolve(null);
+      for (const { resolve } of session.asks.values()) resolve(null);
       session.asks.clear();
       if (!signal.aborted && !session.teardownError) codexSessions.delete(threadId);
     }
@@ -570,7 +603,7 @@ export function createRunner(
     if (session.teardownError) throw session.teardownError;
     if (signal.aborted) return session.run;
     session.abort.abort();
-    for (const resolve of session.asks.values()) resolve(null);
+    for (const { resolve } of session.asks.values()) resolve(null);
     session.asks.clear();
     try {
       await session.run;
@@ -691,10 +724,7 @@ export function createRunner(
           };
           return { type: 'image' as const, source };
         });
-        // Other files are put in the folder Claude works in, and the words end with where they are.
-        const paths = fileIds.length ? files.copyTo(session.folder, fileIds) : [];
-        const listed = paths.length ? ['Attached files:', ...paths.map((path) => `- ${path}`)].join('\n') : '';
-        const said = [text, listed].filter(Boolean).join('\n\n');
+        const said = withAttachedFiles(session.folder, text, fileIds);
         const words = said ? [{ type: 'text' as const, text: said }] : [];
         session.input.push({
           type: 'user',

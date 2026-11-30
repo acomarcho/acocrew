@@ -88,7 +88,7 @@ export function threadTools(threadId: string, { db, start, send }: ThreadOps) {
             .describe('Branch a new worktree starts from. Default: the remote main branch. Not used with "this".'),
           agent: z.enum(['claude', 'codex']).default('claude').describe('The coding agent for the new thread.'),
           model: z.string().optional().describe('Claude model. Omit for Codex to use its configured default.'),
-          effort: z.enum(ids(EFFORTS)).default('medium'),
+          effort: z.enum(ids(EFFORTS)).optional(),
           context: z.enum(ids(CONTEXTS)).optional().describe('Claude context size. Omit for Codex.'),
           fast: z.boolean().default(false),
           access: z
@@ -111,7 +111,7 @@ export function threadTools(threadId: string, { db, start, send }: ThreadOps) {
             files: [],
             model: model ?? (agent === 'codex' ? CODEX_DEFAULT_MODEL : 'claude-opus-5-5'),
             context: context ?? (agent === 'codex' ? '200k' : '1m'),
-            effort,
+            effort: effort ?? (agent === 'codex' ? '' : 'medium'),
             fast,
             access: (access as Access) ?? thread.access,
           };

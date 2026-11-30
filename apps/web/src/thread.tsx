@@ -62,7 +62,6 @@ import { pluginsFor, ShownFile, shownPrefix } from './shown';
 import {
   agentName,
   Avatar,
-  codexMessage,
   Composer,
   Elapsed,
   FileChip,
@@ -360,25 +359,28 @@ function Working({ agent, lead, since }: { agent: Thread['agent']; lead: boolean
   );
 }
 
-// How full Claude's context window is after its latest call, as a bar and as "182K / 1M".
+// How full the agent's context window is after its latest call, as a bar and as "182K / 1M".
 function ContextBar({ thread }: { thread: Thread }) {
   const models = useApp((state) => state.models);
   const used = thread.contextUsed;
-  if (used === null) return null;
-  const max = contextWindow(thread, models);
+  const max = thread.agent === 'codex' ? thread.contextCapacity : contextWindow(thread, models);
+  if (used === null || !max) return null;
+  const filled = Math.min(used, max);
+  const label = `${tokens(used)} / ${tokens(max)}`;
   return (
     <Row lead={false}>
       <div className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums" title="Context window used">
         <div
           role="progressbar"
           aria-label="Context window used"
-          aria-valuenow={used}
+          aria-valuenow={filled}
           aria-valuemax={max}
+          aria-valuetext={label}
           className="h-1 w-24 overflow-hidden rounded-full bg-muted"
         >
-          <div className="h-full bg-primary" style={{ width: `${(used / max) * 100}%` }} />
+          <div className="h-full bg-primary" style={{ width: `${(filled / max) * 100}%` }} />
         </div>
-        {tokens(used)} / {tokens(max)}
+        {label}
       </div>
     </Row>
   );
@@ -503,17 +505,27 @@ function Reply({
   onSend: () => void;
 }) {
   const codex = thread.agent === 'codex';
-  const commands = useCommands(codex ? undefined : `thread=${thread.id}`);
+  const idle = thread.status === 'done' || thread.status === 'failed';
+  const commands = useCommands(new URLSearchParams({ thread: thread.id }).toString(), codex && idle);
   // What this person typed and has not sent yet. Of the settings it holds only what they changed. The rest
   // follows the thread, so a teammate's change shows up here and is not undone by the next reply.
   const draft = useDraft(thread.id);
   const { model, effort, context, fast, access } = thread;
-  const settings: Settings = { model, effort, context, fast, access, ...(codex ? {} : draft.settings) };
+  const settings: Settings = { model, effort, context, fast, access, ...draft.settings };
+  // A Codex reply can be queued. Keep the selected settings until the server actually applies them.
+  const settled =
+    draft.settings && Object.entries(draft.settings).every(([key, value]) => thread[key as keyof Settings] === value);
+  useEffect(() => {
+    if (codex && settled && Object.keys(draft.settings ?? {}).length) editDraft(thread.id, { settings: {} });
+  }, [codex, settled, draft.settings, thread.id]);
+  const optionsOnly = questions?.allowText === false;
   return (
     <Composer
       placeholder={
         questions
-          ? 'Type your own answer, or leave this blank to use the selected option'
+          ? optionsOnly
+            ? 'Choose an option, then send'
+            : 'Type your own answer, or leave this blank to use the selected option'
           : codex
             ? 'Reply to Codex'
             : 'Reply in thread'
@@ -522,23 +534,20 @@ function Reply({
       value={draft}
       onChange={(change) => editDraft(thread.id, change(draftOf(thread.id)))}
       settings={settings}
-      onSettings={
-        codex
-          ? undefined
-          : (next) => {
-              const changed = Object.entries(next).filter(([key, value]) => thread[key as keyof Settings] !== value);
-              editDraft(thread.id, { settings: Object.fromEntries(changed) });
-            }
-      }
+      onSettings={(next) => {
+        const changed = Object.entries(next).filter(([key, value]) => thread[key as keyof Settings] !== value);
+        editDraft(thread.id, { settings: Object.fromEntries(changed) });
+      }}
       commands={commands}
       canSendEmpty={questions?.canSend}
+      optionsOnly={optionsOnly}
       textOnly={Boolean(questions)}
       onSend={async (message) => {
         onSend();
-        // While Claude has a question open, the message box answers it.
+        // While the agent has a question open, the message box answers it.
         if (questions) return questions.send(message.text);
-        await sendMessage(thread.id, codex ? codexMessage(message.text, thread) : { ...message, ...settings });
-        editDraft(thread.id, { settings: {} });
+        await sendMessage(thread.id, { ...message, ...settings });
+        if (!codex) editDraft(thread.id, { settings: {} });
       }}
       onStop={active ? () => void stopThread(thread.id).catch(() => {}) : undefined}
     />
@@ -663,8 +672,7 @@ export function ThreadView({ thread, channel }: { thread: Thread; channel: Chann
           {thread.status === 'working' && show !== 'people' && (
             <Working agent={agent} lead={byUser(rows.at(-1))} since={thread.since} />
           )}
-          {/* The bar is about Claude, so it goes away with the rest of Claude's side. */}
-          {show !== 'people' && agent !== 'codex' && <ContextBar thread={thread} />}
+          {show !== 'people' && <ContextBar thread={thread} />}
         </div>
         <div className="p-3 pt-0">
           {todos?.kind === 'todos' && <Todos agent={agent} todos={todos.todos} />}

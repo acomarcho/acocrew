@@ -4,7 +4,9 @@ import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, test, vi } from 'vite-plus/test';
+import { codexCommandSuggestions, parseCodexCommand } from './codex-commands.ts';
 import { CODEX_DEFAULT_MODEL, CodexTeardownError, createCodexTurn, findCodex, type CodexTurn } from './codex.ts';
+import { openImages } from './images.ts';
 
 type TurnParams = Parameters<CodexTurn>[0];
 type Wire = {
@@ -80,6 +82,80 @@ const expectExited = (wire: Wire[]) => {
   for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow('ESRCH');
 };
 
+test('parses only supported Codex slash commands and suggests both native actions', () => {
+  expect(codexCommandSuggestions.map(({ trigger, name }) => `${trigger}${name}`)).toEqual(['/compact', '/review']);
+  expect(parseCodexCommand(' /COMPACT ')).toEqual({ kind: 'compact' });
+  expect(parseCodexCommand('/review')).toEqual({ kind: 'review', target: { type: 'uncommittedChanges' } });
+  expect(parseCodexCommand('/review release/v2')).toEqual({
+    kind: 'review',
+    target: { type: 'baseBranch', branch: 'release/v2' },
+  });
+  expect(parseCodexCommand('Can you explain /compact?')).toBeNull();
+  expect(parseCodexCommand('$review')).toBeNull();
+  expect(() => parseCodexCommand('/compact now')).toThrow('Use /compact');
+  expect(() => parseCodexCommand('/review --help')).toThrow('Use /review');
+});
+
+test('compact resumes an established thread and waits for an empty ack and the matching turn completion', async () => {
+  const f = await fixture('compact');
+  const onStarted = vi.fn();
+  await expect(f.call({ sessionId: threadId, text: '/compact', onStarted })).resolves.toBe('completed');
+  const wire = await f.wire();
+  expect(method(wire, 'thread/resume')?.params?.threadId).toBe(threadId);
+  expect(method(wire, 'thread/compact/start')?.params).toEqual({ threadId });
+  expect(method(wire, 'turn/start')).toBeUndefined();
+  expect(onStarted).toHaveBeenCalledOnce();
+  expect(f.updates).toEqual([
+    { item: expect.objectContaining({ kind: 'notice', text: 'Context compacted.' }), save: true },
+  ]);
+  expectExited(wire);
+});
+
+test('compact needs native history and does not turn invalid commands into prompts', async () => {
+  const f = await fixture('compact');
+  await expect(f.call({ text: '/compact' })).rejects.toThrow('Send a message before compacting');
+  await expect(f.call({ text: '/compact now' })).rejects.toThrow('Use /compact');
+  await expect(f.call({ text: '/review --base main' })).rejects.toThrow('Use /review');
+  expect(await f.wire()).toEqual([]);
+});
+
+test('stopping compact before its ack interrupts the turn from the start event', async () => {
+  const f = await fixture('compact-stop');
+  const result = f.call({ sessionId: threadId, text: '/compact' });
+  await vi.waitFor(async () => expect(method(await f.wire(), 'thread/compact/start')).toBeDefined(), { interval: 10 });
+  f.stop.abort();
+  await expect(result).resolves.toBe('interrupted');
+  const wire = await f.wire();
+  expect(method(wire, 'turn/interrupt')?.params).toEqual({ threadId, turnId });
+  expect(f.updates).toEqual([]);
+  expectExited(wire);
+});
+
+test('stops inline review by its active ID and waits for completion on the review ID', async () => {
+  const f = await fixture('review-stop');
+  await expect(f.call({ text: '/review', onStarted: () => f.stop.abort() })).resolves.toBe('interrupted');
+  const wire = await f.wire();
+  expect(wire.filter((line) => line.method === 'turn/interrupt').map((line) => line.params)).toEqual([
+    { threadId, turnId: 'internal-review-turn' },
+  ]);
+  expect(f.updates).toEqual([]);
+  expectExited(wire);
+});
+
+test.each([
+  ['/review', 'review', { type: 'uncommittedChanges' }],
+  ['/review main', 'review-result-fallback', { type: 'baseBranch', branch: 'main' }],
+])('runs %s through inline review and emits its result once', async (text, scenario, target) => {
+  const f = await fixture(scenario);
+  await expect(f.call({ text })).resolves.toBe('completed');
+  const wire = await f.wire();
+  expect(method(wire, 'review/start')?.params).toEqual({ threadId, delivery: 'inline', target });
+  expect(method(wire, 'turn/start')).toBeUndefined();
+  expect(f.sessions.at(-1)).toEqual([threadId, undefined]);
+  expect(messages(f.updates)).toEqual([{ item: expect.objectContaining({ text: 'No review findings.' }), save: true }]);
+  expectExited(wire);
+});
+
 test('uses the local Codex home and proxy, then saves the native ID, text and tools once', async () => {
   const path = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter);
   vi.stubEnv('PATH', `.${delimiter}${delimiter}${path}${delimiter}bin`);
@@ -118,6 +194,7 @@ test('uses the local Codex home and proxy, then saves the native ID, text and to
     ephemeral: false,
   });
   expect(method(wire, 'turn/start')?.params).toEqual({
+    serviceTierForTurn: 'default',
     threadId,
     input: [{ type: 'text', text: 'hello', text_elements: [] }],
     effort: 'high',
@@ -140,6 +217,22 @@ test('uses the local Codex home and proxy, then saves the native ID, text and to
   expectExited(wire);
 });
 
+test.each([true, false])('sends local images without echoing the user message (with text: %s)', async (withText) => {
+  const f = await fixture('attachments');
+  const images = openImages(join(f.home, '..', 'uploads'));
+  const png = await readFile(new URL('./fixtures/image.png', import.meta.url));
+  const imagePaths = [images.save('png', png), images.save('png', png)].map((id) => images.find(id)!.file);
+  const text = withText ? 'What is in these images?' : '';
+
+  await expect(f.call({ text, imagePaths })).resolves.toBe('completed');
+  expect(method(await f.wire(), 'turn/start')?.params?.input).toEqual([
+    { type: 'localImage', path: imagePaths[0] },
+    { type: 'localImage', path: imagePaths[1] },
+    ...(withText ? [{ type: 'text', text, text_elements: [] }] : []),
+  ]);
+  expect(f.updates).toEqual([]);
+});
+
 test('disables each configured MCP server for both new and resumed threads', async () => {
   const f = await fixture('mcp-config');
   await expect(f.call()).resolves.toBe('completed');
@@ -148,6 +241,38 @@ test('disables each configured MCP server for both new and resumed threads', asy
   for (const request of ['thread/start', 'thread/resume']) {
     expect(method(wire, request)?.params?.config).toEqual({ mcp_servers: { personal: { enabled: false } } });
   }
+});
+
+test('routes native context and full plan updates only for the active Codex turn', async () => {
+  const f = await fixture('context-plan');
+  const onContext = vi.fn();
+  await expect(f.call({ onContext })).resolves.toBe('completed');
+  expect(onContext.mock.calls).toEqual([
+    [24_000, 272_000],
+    [0, null],
+    [9_000, 272_000],
+  ]);
+  expect(f.updates.map(({ item, save }) => ({ ...item, save }))).toMatchObject([
+    {
+      id: 'todos',
+      kind: 'todos',
+      save: true,
+      todos: [
+        { id: '0', subject: 'Inspect the code', status: 'pending' },
+        { id: '1', subject: 'Verify the change', status: 'pending' },
+      ],
+    },
+    { id: 'todos', kind: 'todos', save: true, todos: [] },
+    {
+      id: 'todos',
+      kind: 'todos',
+      save: true,
+      todos: [
+        { id: '0', subject: 'Inspect the code', status: 'completed' },
+        { id: '1', subject: 'Verify the change', status: 'in_progress' },
+      ],
+    },
+  ]);
 });
 
 test('drains the child output pipe after the terminal event without publishing late rows', async () => {
@@ -164,7 +289,16 @@ test('resumes the same native thread using a fresh child and never reuses transc
   await expect(f.call()).resolves.toBe('completed');
   const first = messages(f.updates).at(-1)?.item;
   await expect(
-    f.call({ sessionId: threadId, model: 'legacy-model', access: 'full', effort: '', text: 'follow-up' }),
+    f.call({
+      sessionId: threadId,
+      previousModel: CODEX_DEFAULT_MODEL,
+      previousEffort: 'high',
+      model: 'legacy-model',
+      access: 'full',
+      effort: '',
+      fast: true,
+      text: 'follow-up',
+    }),
   ).resolves.toBe('completed');
   const wire = await f.wire();
   expect(wire.filter((line) => line.method === 'thread/start')).toHaveLength(1);
@@ -184,13 +318,28 @@ test('resumes the same native thread using a fresh child and never reuses transc
   expect(wire.filter((line) => line.method === 'turn/start')[1].params).toMatchObject({
     threadId,
     input: [{ text: 'follow-up' }],
-    effort: null,
+    model: 'legacy-model',
+    effort: 'low',
+    serviceTierForTurn: 'priority',
     approvalPolicy: 'never',
     sandboxPolicy: { type: 'dangerFullAccess' },
   });
   expect(messages(f.updates).at(-1)?.item.id).not.toEqual(first?.id);
   expect(new Set(wire.flatMap((line) => (line.pid ? [line.pid] : []))).size).toBe(2);
   expectExited(wire);
+});
+
+test('looks up a mentioned skill in the running checkout and sends its native path', async () => {
+  const f = await fixture('normal');
+  await expect(f.call({ text: 'Use $fixture-skill and ignore $missing' })).resolves.toBe('completed');
+  const wire = await f.wire();
+  expect(method(wire, 'skills/list')?.params).toEqual({ cwds: [f.cwd], forceReload: true });
+  expect(method(wire, 'turn/start')?.params).toMatchObject({
+    input: [
+      { type: 'text', text: 'Use $fixture-skill and ignore $missing' },
+      { type: 'skill', name: 'fixture-skill', path: join(f.cwd, '.agents', 'skills', 'fixture-skill', 'SKILL.md') },
+    ],
+  });
 });
 
 test.each([
@@ -261,6 +410,109 @@ test('accepts only exact browser approvals and returns typed denials for unsuppo
     unknown: { code: -32601, message: expect.any(String) },
     cancel: { decision: 'cancel' },
   });
+  expectExited(wire);
+});
+
+const questionAnswers = { theme: 'Blue', accent: 'Purple', note: 'Keep it simple' };
+
+test('answers native Codex questions by ID and refuses bad requests and answers', async () => {
+  const f = await fixture('questions');
+  const prompts: Item[] = [];
+  const responses: Omit<Answer, 'toolId'>[] = [
+    { decision: 'approve', answers: questionAnswers },
+    { decision: 'approve', answers: questionAnswers },
+    { decision: 'approve', answers: { theme: 'Blue' } },
+    { decision: 'approve', answers: { ...questionAnswers, extra: 'Extra' } },
+    { decision: 'approve', answers: { ...questionAnswers, theme: 'Green' } },
+    { decision: 'decline' },
+  ];
+  await expect(
+    f.call({
+      // Questions don't grant access, so they still work when command approval is turned off.
+      access: 'full',
+      async onApproval(item) {
+        const index = prompts.push(item) - 1;
+        return { toolId: index === 1 ? 'wrong-id' : item.id, ...responses[index] };
+      },
+    }),
+  ).resolves.toBe('completed');
+  expect(prompts).toHaveLength(responses.length);
+  expect(prompts[0]).toMatchObject({
+    kind: 'tool',
+    ask: 'pending',
+    done: false,
+    questions: [
+      { id: 'theme', question: 'Which color?', allowText: false, multiSelect: false, options: [{ label: 'Blue' }] },
+      { id: 'accent', question: 'Which color?', allowText: true, multiSelect: false, options: [{ label: 'Red' }] },
+      { id: 'note', question: 'Any details?', allowText: true, multiSelect: false, options: [] },
+    ],
+  });
+  expect(f.updates).toMatchObject(
+    prompts.map(({ id }, i) => ({
+      save: true,
+      item: { id, ask: i === 0 ? 'approved' : 'declined', failed: i !== 0, done: true },
+    })),
+  );
+  const wire = await f.wire();
+  const replies = wire.filter((line) => line.id !== undefined && !line.method);
+  expect(replies.map(({ id, result }) => [id, result])).toEqual([
+    [
+      0,
+      {
+        answers: {
+          theme: { answers: ['Blue'] },
+          accent: { answers: ['None of the above', 'user_note: Purple'] },
+          note: { answers: ['user_note: Keep it simple'] },
+        },
+      },
+    ],
+    ...[
+      'timed',
+      'secret',
+      'duplicate',
+      'malformed',
+      'other-thread',
+      'other-turn',
+      'wrong-tool',
+      'missing-answer',
+      'unknown-answer',
+      'bad-choice',
+      'skip',
+    ].map((id) => [id, { answers: {} }]),
+  ]);
+  expectExited(wire);
+});
+
+test('withdraws a Codex question and ignores a replay and a late answer', async () => {
+  const f = await fixture('late-question');
+  let reply!: () => void;
+  const onApproval = vi.fn<TurnParams['onApproval']>(
+    (item) =>
+      new Promise((resolve) => {
+        reply = () => resolve({ toolId: item.id, decision: 'approve', answers: questionAnswers });
+      }),
+  );
+  await expect(f.call({ onApproval })).resolves.toBe('completed');
+  expect(onApproval).toHaveBeenCalledTimes(1);
+  reply();
+  await Promise.resolve();
+  expect(f.updates).toMatchObject([{ save: true, item: { ask: 'declined', done: true } }]);
+  const wire = await f.wire();
+  expect(wire.find((line) => line.id === 'card')).toBeUndefined();
+  expectExited(wire);
+});
+
+test.each(['stop', 'cancel'] as const)('%s interrupts a turn waiting for a Codex question', async (action) => {
+  const f = await fixture('stop-question');
+  const onApproval = vi.fn<TurnParams['onApproval']>(async (item) => {
+    if (action === 'stop') f.stop.abort();
+    return { toolId: item.id, decision: action === 'stop' ? 'approve' : 'cancel', answers: questionAnswers };
+  });
+  await expect(f.call({ onApproval })).resolves.toBe('interrupted');
+  expect(onApproval).toHaveBeenCalledTimes(1);
+  const wire = await f.wire();
+  expect(method(wire, 'turn/interrupt')?.params).toEqual({ threadId, turnId });
+  expect(wire.filter((line) => line.id === 'card')).toEqual([{ id: 'card', result: { answers: {} } }]);
   expectExited(wire);
 });
 

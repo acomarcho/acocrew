@@ -62,7 +62,7 @@ import { FIRST_ADMIN } from './auth.ts';
 import { CHECK_MS } from './automations.ts';
 import { CODEX_DEFAULT_MODEL, CodexTeardownError, createCodexTurn, type CodexTurn } from './codex.ts';
 import * as gitModule from './git.ts';
-import { openDb, type Db } from './db.ts';
+import { loadItems, openDb, type Db } from './db.ts';
 import { createProxy, PROXY_DEFAULTS } from './proxy.ts';
 import type { QueryFn } from './runner.ts';
 import { automations, channels, chats, events, seen, session as sessions, shares, threads } from './schema.ts';
@@ -306,7 +306,11 @@ let sockets: WebSocket[];
 let gh = GH;
 
 // Starts (or restarts) the server with a Claude that plays `script`.
-async function serve(script: Line[], naming?: Line[], codex: Pick<Deps, 'codexTurn'> = {}) {
+async function serve(
+  script: Line[],
+  naming?: Line[],
+  codex: Pick<Deps, 'codexTurn' | 'codexModels' | 'codexCommands'> = {},
+) {
   await server?.close();
   claude = fakeClaude(script, naming);
   server = await startServer(0, { db, query: claude.query, home, images, worktrees, secret: 'test', gh, ...codex }); // 0 = any free port
@@ -3099,16 +3103,14 @@ test('offers the Codex default when the CLI is available, separately from the Cl
       window: null,
     },
   ]);
-  const image = await uploaded();
-  const file = await sent();
   for (const settings of [
     { agent: 'other' },
     { model: HAIKU.model },
     { context: '1m' },
     { fast: true },
     { effort: 'max' },
-    { images: [image] },
-    { files: [file] },
+    { images: ['missing-image'] },
+    { files: ['missing-file'] },
   ])
     expect((await create({ ...CODEX_START, ...settings })).status, JSON.stringify(settings)).toBe(400);
   expect(allThreads()).toEqual([]);
@@ -3133,14 +3135,21 @@ test('Codex creates, asks permission across WebSocket reconnect, and resumes aft
   await reconnect.open(thread.id);
   expect(reconnect.screen(thread.id)).toContain('Approve command asking');
   expect(await (await commands(`thread=${thread.id}`)).json()).toEqual([]);
+  expect((await say(thread, '/review', CODEX_MESSAGE)).status).toBe(400);
   expect((await retitle(thread)).status).toBe(400);
   expect((await rename(thread, 'By hand')).status).toBe(200);
-  for (const notSupported of [{ decision: 'always' }, { decision: 'approve', answers: { a: 'b' } }] as const)
-    expect((await answer(thread, { toolId: 'codex-approval', ...notSupported })).status).toBe(400);
+  expect((await answer(thread, { toolId: 'codex-approval', decision: 'always' })).status).toBe(400);
+  expect((await answer(thread, { toolId: 'codex-approval', decision: 'approve', answers: { a: 'b' } })).status).toBe(
+    409,
+  );
   expect(approvals).toHaveLength(0);
   const allow = { toolId: 'codex-approval', decision: 'approve' } as const;
   expect((await answer(thread, allow)).status).toBe(200);
   await reconnect.status(thread.id, 'done');
+  expect(await (await commands(`thread=${thread.id}`)).json()).toEqual([
+    expect.objectContaining({ name: 'compact' }),
+    expect.objectContaining({ name: 'review' }),
+  ]);
   expect(approvals).toEqual([allow]);
   expect(reconnect.tool(thread.id, 'Approve command')).toMatchObject({ ask: 'approved', done: true });
   expect(reconnect.items(thread.id)).toContainEqual(
@@ -3166,15 +3175,13 @@ test('Codex creates, asks permission across WebSocket reconnect, and resumes aft
   );
   await after.open(thread.id);
   expect(after.items(thread.id)).toContainEqual(expect.objectContaining({ by: 'codex', text: 'Codex: first prompt' }));
-  const image = await uploaded();
   for (const settings of [
     { agent: 'claude' },
     { model: 'other' },
     { context: '1m' },
     { fast: true },
-    { effort: 'high' },
-    { access: 'full' },
-    { images: [image] },
+    { effort: 'max' },
+    { images: ['missing-image'] },
   ])
     expect((await say(thread, 'rejected', { ...CODEX_MESSAGE, ...settings })).status, JSON.stringify(settings)).toBe(
       400,
@@ -3187,6 +3194,109 @@ test('Codex creates, asks permission across WebSocket reconnect, and resumes aft
   expect(after.items(thread.id)).toContainEqual(expect.objectContaining({ by: 'codex', text: 'Codex: second prompt' }));
   expect(claude.calls).toEqual([]);
   expect(proxyAsked).toHaveLength(before);
+});
+
+test('Codex discovers models and skills, and changes settings with attachments on the same native thread', async () => {
+  const { turn } = codexFixture();
+  const codexModel = {
+    id: 'gpt-custom',
+    name: 'Proxy GPT',
+    hint: 'A model listed by Codex',
+    bigContext: false,
+    fast: false,
+    efforts: ['minimal', 'high'],
+    imageInput: false,
+    defaultEffort: 'minimal',
+    window: null,
+  };
+  const skill = {
+    name: 'fixture-skill',
+    description: 'Does fixture work',
+    hint: '',
+    skill: true,
+    trigger: '$' as const,
+  };
+  const codexCommands = vi.fn(async (_cwd: string) => [skill]);
+  await serve([], undefined, { codexTurn: turn, codexModels: async () => [codexModel], codexCommands });
+  expect(await (await ask(`${MODELS_PATH}?agent=codex`)).json()).toEqual([
+    expect.objectContaining({ id: CODEX_DEFAULT_MODEL }),
+    codexModel,
+  ]);
+  const tab = await connect();
+  const channel = await addChannel();
+  expect(await (await commands(`channel=${channel.id}&agent=codex`)).json()).toContainEqual(skill);
+  const image = await uploaded();
+  const file = await sent();
+  const first = await post('/api/threads', {
+    ...CODEX_START,
+    channelId: channel.id,
+    path: channel.path,
+    text: '',
+    images: [image],
+    files: [file],
+    access: 'full',
+  });
+  expect(first.status).toBe(200);
+  const thread = (await first.json()) as Thread;
+  await tab.status(thread.id, 'done');
+  expect(await (await commands(`thread=${thread.id}`)).json()).toContainEqual(skill);
+  expect(codexCommands.mock.calls).toEqual([[shop], [shop]]);
+  expect(turn.mock.calls[0]?.[0]).toMatchObject({
+    imagePaths: [join(images, image)],
+    text: `Attached files:\n- .attachments/${file}`,
+  });
+  expect(readFileSync(join(shop, '.attachments', file))).toEqual(ZIP);
+  expect(loadItems(db, thread.id)[0]).toMatchObject({ text: '', images: [image], files: [file] });
+  const settings = { ...CODEX_MESSAGE, model: codexModel.id, effort: 'minimal', access: 'ask' };
+  expect((await say(thread, 'rejected', { ...settings, effort: 'medium' })).status).toBe(400);
+  expect((await say(thread, 'image for a text model', { ...settings, images: [image] })).status).toBe(400);
+  expect((await say(thread, 'follow up', settings)).status).toBe(200);
+  const changed = await tab.until(
+    'thread',
+    ({ thread: row }) => row.id === thread.id && row.status === 'done' && row.model === codexModel.id,
+  );
+  expect(changed.thread).toMatchObject({ model: codexModel.id, effort: 'minimal', access: 'ask' });
+  expect(turn.mock.calls[1]?.[0]).toMatchObject({
+    sessionId: CODEX_SESSION,
+    model: codexModel.id,
+    effort: 'minimal',
+    access: 'ask',
+  });
+  expect((await say(thread, '/compact', { ...settings, images: [image] })).status).toBe(400);
+  expect((await say(thread, '/review', { ...settings, access: 'full' })).status).toBe(400);
+  expect((await say(thread, '/compact extra', settings)).status).toBe(400);
+  expect((await say(thread, '/compact', settings)).status).toBe(200);
+  await vi.waitFor(() => expect(turn.mock.calls[2]?.[0]).toMatchObject({ sessionId: CODEX_SESSION, text: '/compact' }));
+});
+
+test('a queued Codex reply keeps its own access and cannot queue a native review over it', async () => {
+  let release!: () => void;
+  const paused = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const turn = vi.fn<CodexTurn>(async ({ text, onSession, onStarted }) => {
+    onSession(CODEX_SESSION);
+    onStarted?.();
+    if (text === 'first') await paused;
+    return 'completed';
+  });
+  await serve([], undefined, { codexTurn: turn });
+  const tab = await connect();
+  const thread = await startThread('first', CODEX_START);
+  try {
+    expect((await say(thread, 'next', { ...CODEX_MESSAGE, access: 'full' })).status).toBe(200);
+    expect((await say(thread, '/review', CODEX_MESSAGE)).status).toBe(400);
+    expect((await say(thread, 'last', CODEX_MESSAGE)).status).toBe(200);
+    expect(turn.mock.calls.map(([{ access }]) => access)).toEqual(['ask']);
+  } finally {
+    release();
+  }
+  await tab.status(thread.id, 'done');
+  expect(turn.mock.calls.map(([{ text, access }]) => [text, access])).toEqual([
+    ['first', 'ask'],
+    ['next', 'full'],
+    ['last', 'ask'],
+  ]);
 });
 
 test('opening an active Codex thread returns the latest version of each live item once', async () => {
@@ -3378,6 +3488,44 @@ test.each([CODEX_DEFAULT_MODEL, 'gpt-5.4'])('Codex recovers an unwritten session
   expect(wire).not.toContain('"method":"thread/resume"');
   expect(wire).toContain('"text":"continue"');
   expect(wire).not.toContain('"text":"first prompt"');
+});
+
+test('broadcasts native Codex context and plan updates and restores the latest values on restart', async () => {
+  const cwd = makeRepo(join(home, 'code', 'codex-context-plan'));
+  writeFileSync(join(cwd, 'scenario'), 'context-plan');
+  const codexHome = join(cwd, 'codex-home');
+  mkdirSync(codexHome);
+  vi.stubEnv('CODEX_HOME', codexHome);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const run = createCodexTurn(fileURLToPath(new URL('./codex.fake.mjs', import.meta.url)));
+  let release!: () => void;
+  const start = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await serve([], undefined, { codexTurn: (params) => start.then(() => run(params)) });
+  const tab = await connect();
+  const thread = await startThread('make a list', { ...CODEX_START, path: cwd, channelId: (await addChannel(cwd)).id });
+  try {
+    expect(thread).toMatchObject({ contextUsed: null, contextCapacity: null });
+    await tab.open(thread.id);
+  } finally {
+    release();
+  }
+  const live = await tab.until('thread', ({ thread: row }) => row.id === thread.id && row.contextUsed === 24_000);
+  expect(live.thread).toMatchObject({ status: 'working', contextCapacity: 272_000 });
+  const latest = { id: thread.id, contextUsed: 9_000, contextCapacity: 272_000 };
+  expect(await tab.status(thread.id, 'done')).toMatchObject(latest);
+  const plan = 'todos: Inspect the code=completed, Verify the change=in_progress';
+  expect(tab.screen(thread.id)).toContain(plan);
+
+  db = openDb(db.$client.serialize());
+  await serve([], undefined, { codexTurn: run });
+  const after = await connect();
+  expect(after.hello.threads).toContainEqual(expect.objectContaining(latest));
+  await after.open(thread.id);
+  expect(after.screen(thread.id).filter((item) => item.startsWith('todos:'))).toEqual([plan]);
 });
 
 test.each([false, true])(
@@ -3773,6 +3921,7 @@ test('MCP can start a Codex thread with the caller’s sharing and access, and C
   const child = await tab.status(made.id, 'needs');
   expect(child).toMatchObject({
     ...CODEX_START,
+    effort: '',
     channelId: caller.channelId,
     createdBy: caller.createdBy,
     visibility: 'private',

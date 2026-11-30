@@ -45,6 +45,7 @@ export const threadCols = {
   path: threads.path,
   branch: threads.branch,
   contextUsed: threads.contextUsed,
+  contextCapacity: threads.contextCapacity,
   people: threads.people,
   automationId: threads.automationId,
   updatedAt: threads.updatedAt,

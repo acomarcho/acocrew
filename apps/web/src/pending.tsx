@@ -1,4 +1,4 @@
-// What Claude is waiting on the user for: a yes to an action, or an answer to its questions.
+// What the agent is waiting on the user for: a yes to an action, or an answer to its questions.
 // Both are pinned above the message box, so nobody has to scroll to find them.
 import type { Answer, Item, Question, Thread } from '@acocrew/shared';
 import { Check, Ellipsis, Hand, MessageCircleQuestion } from 'lucide-react';
@@ -86,7 +86,7 @@ export function ApprovalPanel({ tool, reply, agent }: { tool: Tool; reply: Reply
   );
 }
 
-// Walks through Claude's questions one at a time. An answer is a picked choice or whatever the user typed.
+// Walks through the agent's questions one at a time. Some questions only accept a listed choice.
 export function useQuestions(tool: Tool | undefined, reply: Reply) {
   const [saved, setSaved] = useState({
     toolId: '',
@@ -100,10 +100,11 @@ export function useQuestions(tool: Tool | undefined, reply: Reply) {
   const state = saved.toolId === tool.id ? saved : { toolId: tool.id, index: 0, answers: {}, picked: [] };
   const question = questions[state.index];
   const last = state.index === questions.length - 1;
+  const allowText = question.allowText !== false;
 
   // Records the answer to the question on screen, then moves on. After the last one, everything is sent.
   const settle = (value: string) => {
-    const answers = { ...state.answers, [question.question]: value };
+    const answers = { ...state.answers, [question.id ?? question.question]: value };
     if (last) return reply({ decision: 'approve', answers });
     setSaved({ toolId: tool.id, index: state.index + 1, answers, picked: [] });
   };
@@ -124,10 +125,12 @@ export function useQuestions(tool: Tool | undefined, reply: Reply) {
         : [label];
       setSaved({ ...state, picked });
     },
-    // The Send button: what was typed wins, otherwise the picked choices.
+    // The Send button: use typed text when allowed, otherwise use the picked choices.
+    allowText,
     canSend: state.picked.length > 0,
     send: async (typed: string) => {
-      const value = typed || state.picked.join(', ');
+      const value = (allowText && typed) || state.picked.join(', ');
+      if (!allowText && !value) throw new Error('Choose one of the listed options first.');
       if (value) await settle(value);
     },
     skip: () => reply({ decision: 'decline' }),
@@ -159,7 +162,7 @@ export function QuestionPanel({ flow }: { flow: Flow }) {
     <div className={panel}>
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
         <MessageCircleQuestion size={15} className="shrink-0 text-rose-500" />
-        <span className="font-medium">{question.header || 'Claude has a question'}</span>
+        <span className="font-medium">{question.header || 'Question'}</span>
         <span className="flex-1" />
         <span className="tabular-nums">{flow.position}</span>
         <button

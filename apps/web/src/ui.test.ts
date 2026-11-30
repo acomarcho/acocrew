@@ -1,6 +1,6 @@
-import type { Model, Thread } from '@acocrew/shared';
+import type { Model } from '@acocrew/shared';
 import { expect, test } from 'vite-plus/test';
-import { agentName, codexMessage, nearestEffort, NEW_THREAD, newThreadSettings, sends } from './ui';
+import { agentName, nearestEffort, NEW_THREAD, newThreadSettings, sends } from './ui';
 
 // A key press in a message box, as the browser reports it.
 const press = (key: string, held: { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean } = {}) => ({
@@ -54,58 +54,57 @@ const CODEX: Model = {
   bigContext: false,
   fast: false,
   efforts: ['low', 'medium', 'high', 'xhigh'],
+  defaultEffort: 'medium',
   window: null,
 };
 
-test('new Codex threads use the configured model, separate settings and text-only wire values', () => {
+test('new Codex threads use the first discovered model by default, not Claude’s draft settings', () => {
   const draft = {
     text: 'hello',
-    images: ['cat.png'],
-    files: ['notes.txt'],
+    images: [],
+    files: [],
     settings: { fast: true, model: 'proxy-gpt', effort: 'max' },
   };
-  const codex = { ...draft, agent: 'codex' as const };
-  expect(newThreadSettings(draft, CODEX)).toEqual({ ...NEW_THREAD, ...draft.settings });
-  expect(newThreadSettings(codex, CODEX)).toEqual({
+  const models = [CODEX, { ...CODEX, id: 'gpt-5.4' }];
+  expect(newThreadSettings(draft, models)).toEqual({ ...NEW_THREAD, ...draft.settings });
+  expect(newThreadSettings({ ...draft, agent: 'codex' }, models)).toEqual({
     model: CODEX.id,
     effort: 'medium',
     access: 'ask',
     context: '200k',
     fast: false,
   });
-  const picked = newThreadSettings({ ...codex, codexSettings: { access: 'full', effort: 'high' } }, CODEX);
-  expect(codexMessage(codex.text, picked)).toEqual({
+});
+
+test('a saved Codex model pick uses its default when the previous reasoning level is not offered', () => {
+  const alternative = {
+    ...CODEX,
+    id: 'gpt-5.4-mini',
+    efforts: ['minimal', 'high'],
+    defaultEffort: 'minimal',
+    fast: true,
+  };
+  const draft = {
+    agent: 'codex' as const,
     text: 'hello',
     images: [],
     files: [],
-    model: CODEX.id,
-    effort: 'high',
+    settings: {},
+    codexSettings: { model: alternative.id, effort: 'xhigh', access: 'full' as const, fast: true },
+  };
+  expect(newThreadSettings(draft, [CODEX, alternative])).toEqual({
+    model: alternative.id,
+    effort: 'minimal',
     access: 'full',
     context: '200k',
-    fast: false,
+    fast: true,
   });
+  expect(newThreadSettings(draft, [CODEX])).toMatchObject({ model: CODEX.id, effort: 'xhigh', fast: false });
+  expect(newThreadSettings(draft, [CODEX, { ...alternative, defaultEffort: undefined }]).effort).toBe('');
+  expect(newThreadSettings({ ...draft, codexSettings: { effort: '' } }, [CODEX]).effort).toBe('');
 });
 
-test('Codex replies keep the thread settings and do not send a runtime switch', () => {
-  const thread = {
-    agent: 'codex' as const,
-    model: 'retired-model',
-    effort: 'xhigh',
-    access: 'ask' as const,
-    context: '1m',
-    fast: true,
-  };
-  expect(codexMessage('carry on', thread)).toEqual({
-    text: 'carry on',
-    images: [],
-    files: [],
-    model: 'retired-model',
-    effort: 'xhigh',
-    access: 'ask',
-    context: '200k',
-    fast: false,
-  });
-  const label = (thread: Pick<Thread, 'agent' | 'model'>) => agentName(thread.agent);
-  expect(label(thread)).toBe('Codex');
-  expect(label({ ...thread, agent: 'claude' })).toBe('Claude');
+test('each agent keeps its own name', () => {
+  expect(agentName('codex')).toBe('Codex');
+  expect(agentName('claude')).toBe('Claude');
 });

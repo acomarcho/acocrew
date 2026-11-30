@@ -15,7 +15,7 @@ export type Draft = {
   // works and who sees it.
   channelId?: string;
   agent?: Thread['agent'];
-  codexSettings?: Pick<Settings, 'access' | 'effort'>;
+  codexSettings?: Partial<Pick<Settings, 'model' | 'access' | 'effort' | 'fast'>>;
   place?: string;
   from?: string;
   path?: string;
