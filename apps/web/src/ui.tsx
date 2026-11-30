@@ -37,6 +37,7 @@ import {
   ChartColumn,
   ChevronRight,
   Clock,
+  DollarSign,
   FileText,
   FolderGit2,
   GitBranch,
@@ -66,7 +67,7 @@ import {
 } from 'lucide-react';
 import { createPortal } from 'react-dom';
 import { TransformComponent, TransformWrapper } from 'react-zoom-pan-pinch';
-import { CommandMenu, suggest, useCommands, useSuggestions } from './commands';
+import { commandText, CommandMenu, suggest, useCommands, useSuggestions } from './commands';
 import {
   attachedTo,
   draftOf,
@@ -466,7 +467,11 @@ export function Picker({
                   value={typed}
                   placeholder={search}
                   onChange={(e) => setTyped(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && shown.length > 0 && pick(shown[0].id)}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Enter' || e.nativeEvent.isComposing || shown.length === 0) return;
+                    e.preventDefault();
+                    pick(shown[0].id);
+                  }}
                   className="w-full bg-transparent text-base text-foreground outline-none placeholder:text-muted-foreground md:text-sm"
                 />
               </label>
@@ -568,17 +573,31 @@ const CODEX_ACCESS = ACCESS.map((option) =>
   option.id === 'full' ? { ...option, hint: 'Codex acts without asking' } : option,
 );
 
-export function newThreadSettings(draft: Draft, codexModel?: Model): Settings {
+const DEFAULT_EFFORT = { id: '', name: 'Default', hint: 'Use the model’s default reasoning' };
+const CODEX_EFFORTS = [
+  { id: 'none', name: 'None', hint: 'No extra reasoning' },
+  { id: 'minimal', name: 'Minimal', hint: 'A little extra reasoning' },
+  ...EFFORTS,
+];
+
+const codexEffort = (model: Model | undefined, picked?: string) =>
+  picked === '' || (picked !== undefined && model?.efforts.includes(picked)) ? picked : (model?.defaultEffort ?? '');
+
+export function newThreadSettings(draft: Draft, codexModels: Model[]): Settings {
   if (draft.agent !== 'codex') return { ...NEW_THREAD, ...draft.settings };
+  const picked = draft.codexSettings;
+  const model = codexModels.find((option) => option.id === picked?.model) ?? codexModels[0];
   return {
-    model: codexModel?.id ?? '',
-    effort: nearestEffort(codexModel?.efforts ?? [], draft.codexSettings?.effort ?? 'medium'),
-    access: draft.codexSettings?.access ?? 'ask',
+    model: model?.id ?? '',
+    effort: codexEffort(model, picked?.effort),
+    access: picked?.access ?? 'ask',
     context: '200k',
-    fast: false,
+    fast: Boolean(model?.fast && picked?.fast),
+    ...(picked?.codexStandard && { codexStandard: true }),
   };
 }
 
+const NATIVE_SPEED = { id: 'native', name: 'Native speed', hint: 'Use Codex’s configured speed' };
 const SPEEDS = [
   { id: 'off', name: 'Standard', hint: 'Normal speed and price' },
   { id: 'on', name: 'Fast', hint: 'Quicker answers, costs more' },
@@ -587,12 +606,6 @@ const SPEEDS = [
 // What a message box holds: the words, and the ids of the images and other files added to them.
 export type Box = { text: string; images: string[]; files: string[] };
 
-// Codex sends text only. A reply uses the settings of the thread, never draft overrides.
-export const codexMessage = (
-  text: string,
-  { model, effort, access }: Pick<Settings, 'model' | 'effort' | 'access'>,
-): NewMessage => ({ text, images: [], files: [], model, effort, access, context: '200k', fast: false });
-
 type ComposerProps = {
   placeholder: string;
   // The box does not keep what it holds. Whoever shows it does, so it can outlive the screen.
@@ -600,14 +613,16 @@ type ComposerProps = {
   onChange: (change: (value: Box) => Box) => void;
   settings: Settings;
   // Without this, settings are fixed for the life of the thread.
-  onSettings?: (settings: Settings) => void;
+  onSettings?: (settings: Partial<Settings>) => void;
   agent?: Thread['agent'];
   blocked?: boolean;
   onSend: (message: Box) => Promise<unknown>;
-  // What Claude can run, suggested while a `/name` is being typed.
+  // What the agent can run, suggested while a `/name` or `$name` is being typed.
   commands: Command[];
   // Send works with an empty box too (a picked answer to a question needs no typing).
   canSendEmpty?: boolean;
+  // An option-only question leaves any unsent text in the draft for after the answer.
+  optionsOnly?: boolean;
   // The box takes words only (an answer to Claude's question cannot carry files or run a command).
   textOnly?: boolean;
   // The box takes words and commands but nothing attached.
@@ -641,16 +656,16 @@ export function Composer({
   onSend,
   commands,
   canSendEmpty,
+  optionsOnly,
   textOnly,
   noAttachments,
   onStop,
   autoFocus,
   sendLabel,
 }: ComposerProps) {
-  const { text } = value;
+  const text = optionsOnly ? '' : value.text;
   const codex = agent === 'codex';
-  const wordsOnly = textOnly || codex;
-  const attachmentFree = noAttachments || wordsOnly;
+  const attachmentFree = noAttachments || textOnly;
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   // Files are uploaded as soon as they are added. These are the ids the server gave back.
@@ -663,11 +678,8 @@ export function Composer({
   const picker = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   // Nothing is suggested while the box takes words only.
-  const list = useSuggestions(
-    box,
-    (caret) => (wordsOnly ? null : suggest(commands, text, caret)),
-    (command: Command) => `/${command.name}`,
-  );
+  const list = useSuggestions(box, (caret) => (textOnly ? null : suggest(commands, text, caret)), commandText);
+  const skills = textOnly ? [] : commands.filter((command) => command.trigger === '$' && command.skill);
   const clean = text.trim();
   const ready = Boolean(clean || images.length || files.length || canSendEmpty) && !sending && !uploading && !blocked;
   // Pasting, dropping and the attach button all end up here. Whether this did anything with the files.
@@ -711,8 +723,10 @@ export function Composer({
   }, []);
   const models = useApp((state) => (codex ? state.codexModels : state.models));
   const model = models.find((option) => option.id === settings.model);
-  // A model the list does not have (a proxy model while the proxy is away) keeps every level on offer.
-  const efforts = EFFORTS.filter((option) => model?.efforts.includes(option.id) ?? true);
+  // A Claude proxy model while the proxy is away keeps every level on offer. Codex uses only what it lists.
+  const efforts = codex
+    ? (model?.efforts ?? []).map((id) => CODEX_EFFORTS.find((effort) => effort.id === id) ?? { id, name: id, hint: '' })
+    : EFFORTS.filter((option) => model?.efforts.includes(option.id) ?? true);
   // The text stays in the box until the server has taken it, so a failed send loses nothing.
   const submit = async () => {
     if (!ready) return;
@@ -721,7 +735,7 @@ export function Composer({
     try {
       await onSend({ text: clean, images, files });
       onChange((value) => ({
-        text: '',
+        text: optionsOnly ? value.text : '',
         images: value.images.filter((id) => !images.includes(id)),
         files: value.files.filter((id) => !files.includes(id)),
       }));
@@ -766,6 +780,7 @@ export function Composer({
       <textarea
         ref={box}
         autoFocus={autoFocus}
+        readOnly={optionsOnly}
         value={text}
         placeholder={placeholder}
         onChange={(e) => {
@@ -815,28 +830,55 @@ export function Composer({
             </button>
           </>
         )}
-        {onSettings && !codex && (
+        {skills.length > 0 && (
+          <Picker
+            icon={<DollarSign size={14} />}
+            value="Skills"
+            options={skills.map((skill) => ({
+              id: commandText(skill),
+              name: commandText(skill),
+              hint: skill.description,
+            }))}
+            search="Search skills"
+            menuClass="-left-8 sm:left-0"
+            labelClass={ICON_ON_PHONE}
+            onChange={(skill) => {
+              const textarea = box.current!;
+              const end = textarea.selectionEnd;
+              const afterWord = /\S$/.test(text.slice(0, end));
+              const at = afterWord ? end + text.slice(end).search(/\s|$/) : end;
+              textarea.focus();
+              textarea.setRangeText(`${afterWord ? ' ' : ''}${skill} `, at, text[at] === ' ' ? at + 1 : at, 'end');
+              textarea.dispatchEvent(new Event('input', { bubbles: true }));
+              list.close();
+            }}
+          />
+        )}
+        {onSettings && (!codex || models.length > 0) && (
           <Picker
             icon={<Sparkles size={14} className="text-primary" />}
             value={settings.model}
             options={models}
             search="Search models"
+            menuClass={codex ? (skills.length ? '-left-16 sm:left-0' : '-left-8 sm:left-0') : undefined}
             onChange={(id) => {
               const picked = models.find((option) => option.id === id)!;
-              onSettings({ ...settings, model: id, effort: nearestEffort(picked.efforts, settings.effort) });
+              const effort = codex
+                ? codexEffort(picked, settings.effort)
+                : nearestEffort(picked.efforts, settings.effort);
+              onSettings({ model: id, effort, ...(!picked.fast && (codex || settings.fast) && { fast: false }) });
             }}
           />
         )}
         {/* Only the levels the model has. Not there for a model whose thinking cannot be set.
             Nudged left on phones so the menus stay on screen. */}
-        {onSettings && (!codex || model) && efforts.length > 0 && (
+        {onSettings && efforts.length > 0 && (
           <Picker
             icon={<Brain size={14} />}
-            // A level saved before the model's levels were known shows as the one that will run.
-            value={model ? nearestEffort(model.efforts, settings.effort) : settings.effort}
-            options={efforts}
-            onChange={(effort) => onSettings({ ...settings, effort })}
-            menuClass={codex ? undefined : '-left-20 sm:left-0'}
+            value={!codex && model ? nearestEffort(model.efforts, settings.effort) : settings.effort}
+            options={codex ? [DEFAULT_EFFORT, ...efforts] : efforts}
+            onChange={(effort) => onSettings({ effort })}
+            menuClass="-left-20 sm:left-0"
             labelClass={ICON_ON_PHONE}
           />
         )}
@@ -845,17 +887,17 @@ export function Composer({
             icon={<Layers size={14} />}
             value={settings.context}
             options={CONTEXTS}
-            onChange={(context) => onSettings({ ...settings, context })}
+            onChange={(context) => onSettings({ context })}
             menuClass="-left-28 sm:left-0"
             labelClass={ICON_ON_PHONE}
           />
         )}
-        {onSettings && !codex && model?.fast && (
+        {onSettings && (codex ? model : model?.fast) && (
           <Picker
             icon={<Zap size={14} className={settings.fast ? 'text-primary' : ''} />}
-            value={settings.fast ? 'on' : 'off'}
-            options={SPEEDS}
-            onChange={(speed) => onSettings({ ...settings, fast: speed === 'on' })}
+            value={settings.fast ? 'on' : codex && !settings.codexStandard ? 'native' : 'off'}
+            options={codex ? [NATIVE_SPEED, ...SPEEDS.filter((speed) => speed.id !== 'on' || model?.fast)] : SPEEDS}
+            onChange={(speed) => onSettings({ fast: speed === 'on', ...(codex && { codexStandard: speed === 'off' }) })}
             menuClass="-left-36 sm:left-0"
             labelClass="hidden"
           />
@@ -865,15 +907,10 @@ export function Composer({
             icon={<ShieldCheck size={14} />}
             value={settings.access}
             options={codex ? CODEX_ACCESS : ACCESS}
-            onChange={(access) => onSettings({ ...settings, access: access as Access })}
-            menuClass={codex ? undefined : '-left-40 sm:left-0'}
+            onChange={(access) => onSettings({ access: access as Access })}
+            menuClass={codex && !model ? '-left-28 sm:left-0' : '-left-40 sm:left-0'}
             labelClass={ICON_ON_PHONE}
           />
-        )}
-        {codex && onSettings && model && (
-          <span className="min-w-0 truncate px-2 text-sm text-muted-foreground" title={model.name}>
-            {model.name}
-          </span>
         )}
         <div className="flex-1" />
         {onStop && (
@@ -954,11 +991,11 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
   const edit = (patch: Partial<Draft>) => editDraft(draftId, { channelId, ...patch });
   const agent = draft.agent ?? 'claude';
   const codex = agent === 'codex';
-  const codexModel = useApp((state) => state.codexModels[0]);
-  const settings = newThreadSettings(draft, codexModel);
+  const codexModels = useApp((state) => state.codexModels);
+  const codexAvailable = codexModels.length > 0;
+  const settings = newThreadSettings(draft, codexModels);
   const place = draft.place ?? PLACES[0].id;
   const visibility = draft.visibility ?? 'private';
-  const commands = useCommands(codex ? undefined : `channel=${channelId}`);
   const places = usePlaces(channelId);
   const branches = places.branches.map(branchOption);
   // A worktree is easier to tell by what its last thread was about than by its branch. The worktrees used
@@ -978,6 +1015,12 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
   const from = pickOf(branches, draft.from);
   const path = pickOf(worktrees, draft.path);
   const fresh = place === 'new';
+  const query = new URLSearchParams({ channel: channelId });
+  if (codex) {
+    query.set('agent', agent);
+    if (!fresh && path) query.set('path', path);
+  }
+  const commands = useCommands(!codex || (codexAvailable && (fresh || path)) ? query.toString() : undefined);
   const list = fresh ? branches : worktrees;
   return (
     <div>
@@ -1010,7 +1053,7 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
         <span className="min-w-0 flex-1 truncate">
           New thread in <b className="text-foreground">#{channel.name}</b>.
         </span>
-        {codexModel && (
+        {codexAvailable && (
           <Picker
             icon={<Sparkles size={14} />}
             value={agent}
@@ -1028,7 +1071,7 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
           Cancel
         </Link>
       </div>
-      {codex && !codexModel && (
+      {codex && !codexAvailable && (
         <p className="mb-2 text-xs text-muted-foreground">
           Codex is unavailable.{' '}
           <button type="button" onClick={() => edit({ agent: 'claude' })} className="text-primary underline">
@@ -1036,27 +1079,25 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
           </button>
         </p>
       )}
-      {codex && attachedTo(draft) > 0 && (
-        <p className="mb-2 text-xs text-muted-foreground">Codex only takes text. Attachments will not be sent.</p>
-      )}
       <Composer
         autoFocus
         agent={agent}
-        blocked={codex && !codexModel}
+        blocked={codex && !codexAvailable}
         placeholder={`What should ${agentName(agent)} work on?`}
         value={draft}
         onChange={(change) => edit(change(draftOf(draftId)))}
         settings={settings}
         onSettings={(settings) => {
-          const { access, effort } = settings;
-          edit(codex ? { codexSettings: { access, effort } } : { settings });
+          edit(
+            codex
+              ? { codexSettings: { ...draft.codexSettings, ...settings } }
+              : { settings: { ...draft.settings, ...settings } },
+          );
         }}
         commands={commands}
         onSend={async (message) => {
           const where = fresh ? { from } : { path };
-          const body = codex ? { ...codexMessage(message.text, settings), agent } : { ...message, ...settings };
-          const thread = await createThread({ channelId, visibility, ...where, ...body });
-          if (codex) dropDraft(draftId);
+          const thread = await createThread({ channelId, visibility, agent, ...where, ...message, ...settings });
           void navigate({ to: '/c/$channelId/t/$threadId', params: { channelId, threadId: thread.id }, replace: true });
         }}
       />

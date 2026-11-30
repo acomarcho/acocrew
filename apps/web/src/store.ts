@@ -369,7 +369,8 @@ export const runAutomation = async (id: string) => {
   return thread;
 };
 
-export const sendMessage = (threadId: string, body: NewMessage) => request(`/api/threads/${threadId}/messages`, body);
+export const sendMessage = (threadId: string, body: NewMessage) =>
+  request<{ at?: number }>(`/api/threads/${threadId}/messages`, body);
 export const answer = (threadId: string, body: Answer) => request(`/api/threads/${threadId}/answers`, body);
 export const stopThread = (threadId: string) => request(`/api/threads/${threadId}/stop`, {});
 // Pins the thread for everyone, or unpins it. The list changes when the server tells everyone.

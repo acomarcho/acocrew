@@ -140,7 +140,7 @@ test('switching runtimes preserves the draft, including each runtime’s setting
   });
   const claude = page.draftOf('new');
   page.editDraft('new', { agent: 'codex' });
-  const codexSettings = { access: 'full', effort: 'high' } as const;
+  const codexSettings = { model: 'gpt-5.4-mini', access: 'full', effort: 'minimal', fast: true } as const;
   page.editDraft('new', { codexSettings });
   page = await load();
   expect(page.draftOf('new')).toEqual({ ...claude, agent: 'codex', codexSettings });

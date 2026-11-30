@@ -11,11 +11,13 @@ export type Draft = {
   files: string[];
   // Only what the person picked. The rest follows the thread, or what a new thread starts with.
   settings: Partial<Settings>;
+  // The last accepted Codex reply can still be queued when this composer is opened again.
+  codexSubmitted?: { at: number; settings: Partial<Settings> };
   // The rest is only there for a thread not started yet: its repository, and what was picked for where it
   // works and who sees it.
   channelId?: string;
   agent?: Thread['agent'];
-  codexSettings?: Pick<Settings, 'access' | 'effort'>;
+  codexSettings?: Partial<Pick<Settings, 'model' | 'access' | 'effort' | 'fast' | 'codexStandard'>>;
   place?: string;
   from?: string;
   path?: string;

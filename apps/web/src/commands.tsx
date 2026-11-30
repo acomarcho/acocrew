@@ -1,12 +1,12 @@
-// Suggestions shown while a word is being typed in a message box: what Claude can run after a `/`, and the
-// people of a thread after an `@` (see chat.tsx). Both use the same list and the same keys.
+// Suggestions while typing in a message box: commands after `/`, Codex skills after `$`,
+// and people after `@` (see chat.tsx). All use the same list and keys.
 import { COMMANDS_PATH, type Command } from '@acocrew/shared';
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { request } from './store';
 
-// `from` says where Claude would run: `thread=<id>`, or `channel=<id>` for a thread not started yet.
+// `from` says where the agent would run: `thread=<id>` for replies, or a channel and optional worktree for a draft.
 // Empty until the server answers. If it cannot, there are just no suggestions.
-export function useCommands(from?: string) {
+export function useCommands(from?: string, refresh?: boolean) {
   const [list, setList] = useState<{ from: string; commands: Command[] }>();
   useEffect(() => {
     if (!from) return;
@@ -16,25 +16,28 @@ export function useCommands(from?: string) {
       () => {},
     );
     return () => void (left = true);
-  }, [from]);
+  }, [from, refresh]);
   return list && list.from === from ? list.commands : [];
 }
 
-// What to suggest for the `/name` that ends at the caret: where its slash is, and what fits, in the order
-// shown. Null when no `/name` is being typed or nothing fits.
+const triggerOf = (command: Command) => command.trigger ?? '/';
+export const commandText = (command: Command) => `${triggerOf(command)}${command.name}`;
+
+// What fits the `/name` or `$name` ending at the caret, and where it starts.
 export function suggest(list: Command[], text: string, caret: number) {
-  // A slash only starts a name at the start of a word, so a path or a link in the message suggests nothing.
-  const typed = /(^|\s)\/(\S*)$/.exec(text.slice(0, caret));
+  // A trigger only starts a name at the start of a word, so paths and links don't open the list.
+  const typed = /(^|\s)([/$])(\S*)$/.exec(text.slice(0, caret));
   if (!typed) return null;
-  const start = typed.index + typed[1].length;
-  const word = typed[2].toLowerCase();
-  // Claude runs a command only when the message starts with it. A skill it also picks up from later on.
-  const first = !text.slice(0, start).trim();
+  const [, space, trigger, name] = typed;
+  const start = typed.index + space.length;
+  const word = name.toLowerCase();
   const starts = (command: Command) => command.name.toLowerCase().startsWith(word);
-  // Later in a message a slash is often just part of the words (`open /docs`), so there only a name that
-  // starts with what was typed fits. At the start of a message a name that contains it fits too.
+  // Slash commands go first in the message. Later on, slash skills only match by prefix to avoid paths.
+  // Dollar skills can go anywhere and match by any part of their name.
+  const anywhere = trigger === '$' || !text.slice(0, start).trim();
   const fits = (command: Command) =>
-    first ? command.name.toLowerCase().includes(word) : command.skill && starts(command);
+    triggerOf(command) === trigger &&
+    (anywhere ? command.name.toLowerCase().includes(word) : command.skill && starts(command));
   // Commands come before skills. Within each, names that start with what was typed come first.
   const rank = (command: Command) => (command.skill ? 2 : 0) + (starts(command) ? 0 : 1);
   const items = list.filter(fits).sort((a, b) => rank(a) - rank(b));
@@ -139,19 +142,18 @@ export function SuggestMenu<T>({ label, list: { menu, lit, setLit, pick }, name,
   );
 }
 
-// The list of what Claude can run.
 export function CommandMenu({ list }: { list: ReturnType<typeof useSuggestions<Command>> }) {
   return (
     <SuggestMenu
       label="Commands and skills"
       list={list}
-      name={(command) => command.name}
+      name={commandText}
       heading={(command) => (command.skill ? 'Skills' : 'Commands')}
     >
       {(command) => (
         <>
           <span className="flex items-baseline gap-2 text-sm">
-            <span className="shrink-0 font-medium">/{command.name}</span>
+            <span className="shrink-0 font-medium">{commandText(command)}</span>
             <span className="min-w-0 truncate text-xs text-muted-foreground">{command.hint}</span>
           </span>
           <span className="block truncate text-xs text-muted-foreground">{command.description}</span>

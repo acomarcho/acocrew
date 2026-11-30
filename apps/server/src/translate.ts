@@ -10,7 +10,7 @@ export type Out = { type: 'item'; item: Item; save: boolean } | { type: 'delta';
 
 // Items are shown in `at` order, so no two may share a time. This clock never repeats and never goes back.
 let last = 0;
-export const nextAt = () => (last = Math.max(Date.now(), last + 1));
+export const nextAt = (after = 0) => (last = Math.max(Date.now(), last + 1, after + 1));
 
 // The most text we keep of one tool's input or output.
 const MAX_TEXT = 20_000;

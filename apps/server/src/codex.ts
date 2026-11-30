@@ -1,24 +1,32 @@
 import type { Access, Answer, Item } from '@acocrew/shared';
-import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
-import { access, realpath, stat } from 'node:fs/promises';
-import { delimiter, isAbsolute, join, resolve } from 'node:path';
+import { realpath, stat } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
+import { defaultModel, enabledSkills, modelPages } from './codex-catalog.ts';
+import { parseCodexCommand } from './codex-commands.ts';
+import { checkCodexConfig, CODEX_DEFAULT_MODEL, spawnCodex } from './codex-process.ts';
 import { nextAt } from './translate.ts';
 
-export const CODEX_DEFAULT_MODEL = 'codex-default';
+export { CODEX_DEFAULT_MODEL, findCodex } from './codex-process.ts';
 export type CodexTurn = (params: {
   cwd: string;
   sessionId: string | null;
   pendingRollout?: string | null;
+  previousModel?: string;
+  previousEffort?: string;
   text: string;
+  imagePaths?: string[];
   model: string;
   effort: string;
   access: Access;
+  fast?: boolean;
+  codexStandard?: boolean;
   signal: AbortSignal;
+  onStarted?: () => void;
   onSession: (id: string | null, pendingRollout?: string) => void;
   onItem: (item: Item, save: boolean) => void;
+  onContext?: (used: number, capacity: number | null) => void;
   onApproval: (item: Item) => Promise<Answer | null>;
 }) => Promise<'completed' | 'interrupted'>;
 
@@ -37,49 +45,10 @@ const err = (value: unknown) => (value instanceof Error ? value : new Error(Stri
 const MAX_TOOL_TEXT = 20_000;
 const BOOT_MS = 30_000;
 const STOP_MS = 1_000;
-// Relative and empty PATH entries would resolve inside a thread's checkout.
-const codexPath = () => (process.env.PATH ?? '').split(delimiter).filter(isAbsolute);
-
-export async function findCodex() {
-  for (const dir of codexPath()) {
-    const binary = join(dir, 'codex');
-    const entry = await stat(binary).catch(() => null);
-    if (
-      entry?.isFile() &&
-      (await access(binary, constants.X_OK).then(
-        () => true,
-        () => false,
-      ))
-    )
-      return binary;
-  }
-}
-
-// Provider credentials belong to App Server, not to model-run shells. Local hooks and MCP tools
-// bypass acocrew's approval flow, so keep them off without overriding login, model, or routing.
-const shellVars = ['PATH', 'SHELL', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'LC_ALL', 'LC_CTYPE'];
-const toolSettings = {
-  web_search: 'disabled',
-  'features.apps': false,
-  'features.plugins': false,
-  'features.hooks': false,
-  'features.remote_plugin': false,
-  'shell_environment_policy.include_only': shellVars,
-};
-const toolArgs = Object.entries(toolSettings).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]);
-
-function checkTools(config: Obj) {
-  for (const [key, expected] of Object.entries(toolSettings)) {
-    const value = key.split('.').reduce<unknown>((node, part) => obj(node)[part], config);
-    if (JSON.stringify(value) !== JSON.stringify(expected)) {
-      throw new Error(`Codex did not apply the required tool setting ${key}; no prompt was sent.`);
-    }
-  }
-}
-
 const commandApproval = 'item/commandExecution/requestApproval';
 const fileApproval = 'item/fileChange/requestApproval';
-const isApproval = (method: string) => method === commandApproval || method === fileApproval;
+const userInput = 'item/tool/requestUserInput';
+const isInteractive = (method: string) => method === commandApproval || method === fileApproval || method === userInput;
 
 function refusal(method: string): Obj | undefined {
   switch (method) {
@@ -91,7 +60,7 @@ function refusal(method: string): Obj | undefined {
       return { decision: { denied: { rejection: 'This approval method is not supported.' } } };
     case 'item/permissions/requestApproval':
       return { permissions: {}, scope: 'turn' };
-    case 'item/tool/requestUserInput':
+    case userInput:
       return { answers: {} };
     case 'mcpServer/elicitation/request':
       return { action: 'decline' };
@@ -128,6 +97,73 @@ function describeTool(item: Obj): Pick<Tool, 'name' | 'detail' | 'input'> | unde
     case 'collabAgentToolCall':
       return { name: 'Agent', detail: str(item.tool), input: str(item.prompt) };
   }
+}
+
+function questionDetails(params: Obj) {
+  // Default mode sends isBlocking: false, but Codex still waits for the tool response. We support
+  // either UI hint for untimed questions; the shared card isn't a timer or a password prompt.
+  if (
+    typeof params.isBlocking !== 'boolean' ||
+    params.autoResolutionMs != null ||
+    !Array.isArray(params.questions) ||
+    !params.questions.length
+  )
+    return;
+  const questions: (NonNullable<Tool['questions']>[number] & { id: string; allowText: boolean })[] = [];
+  const ids = new Set<string>();
+  for (const raw of params.questions) {
+    const { id, header, question, isOther, isSecret, options } = obj(raw);
+    if (
+      typeof id !== 'string' ||
+      !id.trim() ||
+      ids.has(id) ||
+      typeof header !== 'string' ||
+      typeof question !== 'string' ||
+      !question.trim() ||
+      (isOther !== undefined && typeof isOther !== 'boolean') ||
+      (isSecret !== undefined && isSecret !== false) ||
+      (options != null && !Array.isArray(options))
+    )
+      return;
+    ids.add(id);
+    const choices: { label: string; description: string }[] = [];
+    const labels = new Set<string>();
+    for (const rawOption of options ?? []) {
+      const { label, description } = obj(rawOption);
+      if (typeof label !== 'string' || !label.trim() || labels.has(label) || typeof description !== 'string') return;
+      labels.add(label);
+      choices.push({ label, description });
+    }
+    questions.push({
+      id,
+      header,
+      question,
+      options: choices,
+      multiSelect: false,
+      allowText: !choices.length || isOther === true,
+    });
+  }
+  const input = JSON.stringify({ questions });
+  if (input.length > MAX_TOOL_TEXT) return;
+  return { name: 'Questions', detail: questions[0].question, input, questions };
+}
+
+function questionResponse(questions: NonNullable<ReturnType<typeof questionDetails>>['questions'], raw: unknown) {
+  const reply = obj(raw);
+  if (Object.keys(reply).length !== questions.length) return;
+  const answers: [string, { answers: string[] }][] = [];
+  for (const question of questions) {
+    if (!Object.hasOwn(reply, question.id)) return;
+    const value = reply[question.id];
+    if (typeof value !== 'string' || !value.trim() || value.length > MAX_TOOL_TEXT) return;
+    const choice = question.options.some((option) => option.label === value);
+    if (!choice && !question.allowText) return;
+    // Match the native client: choice labels are plain; typed notes use a separate entry.
+    const selected = choice ? [value] : question.options.length ? ['None of the above'] : [];
+    if (!choice) selected.push(`user_note: ${value.trim()}`);
+    answers.push([question.id, { answers: selected }]);
+  }
+  return { answers: Object.fromEntries(answers) };
 }
 
 function approvalDetails(method: string, params: Obj, patch: Obj | undefined) {
@@ -191,12 +227,19 @@ export function createCodexTurn(binary: string): CodexTurn {
     cwd,
     sessionId,
     pendingRollout,
+    previousModel,
+    previousEffort,
     text,
+    imagePaths,
     model,
     effort,
     access,
+    fast,
+    codexStandard,
     signal,
+    onStarted,
     onSession,
+    onContext,
     onItem,
     onApproval,
   }) => {
@@ -207,26 +250,26 @@ export function createCodexTurn(binary: string): CodexTurn {
       onSession(null);
     }
     if (signal.aborted) return 'interrupted';
+    const command = parseCodexCommand(text);
+    const serviceTier = fast ? 'priority' : codexStandard ? 'default' : undefined;
+    if (command?.kind === 'compact' && sessionId === null) {
+      throw new Error('Send a message before compacting this thread.');
+    }
+    if (command && imagePaths?.length) throw new Error('Codex commands do not take attachments.');
+    const startMethod =
+      command?.kind === 'compact' ? 'thread/compact/start' : command?.kind === 'review' ? 'review/start' : 'turn/start';
     const folder = await realpath(cwd);
     if (signal.aborted) return 'interrupted';
 
     const group = process.platform !== 'win32';
-    // Full access must not cause App Server to trust and load settings from the checkout.
-    const trust = `projects={${JSON.stringify(folder)}={trust_level="untrusted"}}`;
-    const env: NodeJS.ProcessEnv = { ...process.env, PATH: codexPath().join(delimiter) };
-    if (env.CODEX_HOME) env.CODEX_HOME = resolve(env.CODEX_HOME);
-    const child = spawn(binary, ['app-server', '--stdio', '-c', trust, ...toolArgs], {
-      cwd: folder,
-      env,
-      detached: group,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const child = spawnCodex(binary, folder);
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     const waiters = new Map<
       RpcId,
       { method: string; resolve: (response: Obj) => void; reject: (error: Error) => void }
     >();
-    const answers = new Map<RpcId, Tool>();
+    const pendingRequests = new Map<RpcId, { item: Tool; method: string }>();
+    const seenRequests = new Set<RpcId>();
     const items = new Map<string, Message | Tool>();
     const finalized = new Set<string>();
     const patches = new Map<string, Obj>();
@@ -237,6 +280,10 @@ export function createCodexTurn(binary: string): CodexTurn {
     let threadId: string | undefined;
     let newRollout: string | undefined;
     let turnId: string | undefined;
+    let compactAcknowledged = false;
+    let compactTurnId = '';
+    let reviewResult: Obj | undefined;
+    let reviewActiveTurnId: string | undefined;
     let sentTurn = false;
     let turnSettled = false;
     let stopped = false;
@@ -262,7 +309,7 @@ export function createCodexTurn(binary: string): CodexTurn {
       settle(stopped ? 'interrupted' : outcome);
       for (const waiter of waiters.values()) waiter.reject(new Error('Codex turn ended.'));
       waiters.clear();
-      answers.clear();
+      pendingRequests.clear();
     }
 
     const stop = () => {
@@ -270,9 +317,12 @@ export function createCodexTurn(binary: string): CodexTurn {
       stopped = true;
       if (!sentTurn) return finish('interrupted');
       stopTimer = setTimeout(() => finish('interrupted'), STOP_MS);
-      for (const id of answers.keys()) send({ id, result: { decision: 'cancel' } });
-      answers.clear();
+      // Put the interrupt first so an empty question reply can't start another model step ahead of it.
       interrupt();
+      for (const [id, pending] of pendingRequests) {
+        send({ id, result: pending.method === userInput ? refusal(userInput) : { decision: 'cancel' } });
+      }
+      pendingRequests.clear();
     };
 
     function send(message: Obj) {
@@ -289,13 +339,16 @@ export function createCodexTurn(binary: string): CodexTurn {
     }
 
     function interrupt() {
-      if (threadId && turnId) {
+      // Inline review items and completion use the reply's ID, but interruption targets the runner's active ID.
+      const activeTurn = command?.kind === 'review' ? reviewActiveTurnId : turnId;
+      if (threadId && turnId && activeTurn) {
         // The reply only acknowledges the request. Keep waiting for the terminal event or the stop deadline.
-        void request('turn/interrupt', { threadId, turnId }).catch(() => {});
+        void request('turn/interrupt', { threadId, turnId: activeTurn }).catch(() => {});
       }
     }
 
     function rejectRequest(id: RpcId, method: string) {
+      seenRequests.add(id);
       const result = refusal(method);
       send(
         result
@@ -304,16 +357,15 @@ export function createCodexTurn(binary: string): CodexTurn {
       );
     }
 
-    async function approve(id: RpcId, method: string, params: Obj) {
+    async function handleRequest(id: RpcId, method: string, params: Obj) {
       const itemId = str(params.itemId);
+      if (!itemId.trim() || finalized.has(itemId)) return rejectRequest(id, method);
       const patch = patches.get(itemId);
+      const question = method === userInput ? questionDetails(params) : undefined;
       const details =
-        access === 'ask' && !stopped && itemId && !finalized.has(itemId)
-          ? approvalDetails(method, params, patch)
-          : undefined;
+        method === userInput ? question : access === 'ask' ? approvalDetails(method, params, patch) : undefined;
       if (!details || (details.input?.length ?? 0) > MAX_TOOL_TEXT || details.detail.length > MAX_TOOL_TEXT)
         return rejectRequest(id, method);
-      if (answers.has(id)) return;
       const item: Tool = {
         id: randomUUID(),
         at: nextAt(),
@@ -323,16 +375,22 @@ export function createCodexTurn(binary: string): CodexTurn {
         failed: false,
         ask: 'pending',
       };
-      answers.set(id, item);
-      const answer = await onApproval(item).catch(() => null);
-      if (terminal || stopped || !answers.delete(id)) return;
+      seenRequests.add(id);
+      pendingRequests.set(id, { item, method });
+      const reply = await onApproval(item).catch(() => null);
+      if (terminal || stopped || !pendingRequests.has(id)) return;
+      const answer = reply?.toolId === item.id ? reply : null;
+      if (question && answer?.decision === 'cancel') return stop();
+      pendingRequests.delete(id);
       const stillExact = !finalized.has(itemId) && (method !== fileApproval || patches.get(itemId) === patch);
+      const approved = answer?.decision === 'approve' && stillExact;
+      if (question) {
+        const result = approved ? questionResponse(question.questions, answer.answers) : undefined;
+        send({ id, result: result ?? refusal(userInput) });
+        return closeApproval(item, Boolean(result));
+      }
       const decision =
-        answer?.toolId === item.id && answer.decision === 'approve' && stillExact
-          ? 'accept'
-          : answer?.toolId === item.id && answer.decision === 'cancel'
-            ? 'cancel'
-            : 'decline';
+        approved && answer.answers === undefined ? 'accept' : answer?.decision === 'cancel' ? 'cancel' : 'decline';
       send({ id, result: { decision } });
       closeApproval(item, decision === 'accept');
     }
@@ -349,8 +407,12 @@ export function createCodexTurn(binary: string): CodexTurn {
       if (!itemId || finalized.has(itemId)) return;
       const prior = items.get(itemId);
       const base = { id: prior?.id ?? randomUUID(), at: prior?.at ?? nextAt() };
+      if (command?.kind === 'review' && raw.type === 'exitedReviewMode') {
+        if (done && str(raw.review).trim()) reviewResult = raw;
+        return;
+      }
       if (raw.type === 'agentMessage') {
-        if (!done || typeof raw.text !== 'string') return;
+        if (!done || typeof raw.text !== 'string' || !raw.text.trim()) return;
         const item: Message = { ...base, kind: 'message', by: 'codex', text: raw.text };
         items.set(itemId, item);
         finalized.add(itemId);
@@ -398,12 +460,51 @@ export function createCodexTurn(binary: string): CodexTurn {
               if (raw.status !== 'inProgress') emitItem(raw, true);
             }
           }
-          for (const item of answers.values()) closeApproval(item, false);
+          // Recent App Servers also emit the review result as an agent message. Keep one copy.
+          if (reviewResult) {
+            const text = str(reviewResult.review);
+            const alreadyShown = [...items].some(
+              ([id, item]) => finalized.has(id) && item.kind === 'message' && item.text === text,
+            );
+            if (!alreadyShown) emitItem({ ...reviewResult, type: 'agentMessage', text }, true);
+          }
+          for (const { item } of pendingRequests.values()) closeApproval(item, false);
+          if (command?.kind === 'compact' && turn.status === 'completed') {
+            onItem({ id: randomUUID(), at: nextAt(), kind: 'notice', text: 'Context compacted.' }, true);
+          }
         }
         if (turn.status === 'completed' || turn.status === 'interrupted') return finish(turn.status);
         return finish(new Error(str(obj(turn.error).message) || turnError || 'Codex reported a failed turn.'));
       }
       if (stopped) return;
+      if (method === 'thread/tokenUsage/updated') {
+        // `total` accumulates over the session; only the latest call fills the current window.
+        const usage = obj(params.tokenUsage);
+        const used = obj(usage.last).totalTokens;
+        const capacity = usage.modelContextWindow;
+        if (typeof used !== 'number' || !Number.isSafeInteger(used) || used < 0) return;
+        onContext?.(
+          used,
+          typeof capacity === 'number' && Number.isSafeInteger(capacity) && capacity > 0 ? capacity : null,
+        );
+        return;
+      }
+      if (method === 'turn/plan/updated') {
+        if (!Array.isArray(params.plan)) return;
+        const todos: Extract<Item, { kind: 'todos' }>['todos'] = [];
+        for (const raw of params.plan) {
+          const { step, status } = obj(raw);
+          if (typeof step !== 'string' || (status !== 'pending' && status !== 'inProgress' && status !== 'completed'))
+            return;
+          todos.push({
+            id: String(todos.length),
+            subject: step,
+            status: status === 'inProgress' ? 'in_progress' : status,
+          });
+        }
+        onItem({ id: 'todos', kind: 'todos', todos, at: nextAt() }, true);
+        return;
+      }
       if (method === 'error') {
         if (params.willRetry === false) turnError = str(obj(params.error).message);
         return;
@@ -435,6 +536,14 @@ export function createCodexTurn(binary: string): CodexTurn {
       }
     }
 
+    function identifyTurn(id: string) {
+      turnId = id;
+      clearTimeout(bootTimer);
+      if (stopped) interrupt();
+      else onStarted?.();
+      for (const message of early.splice(0)) hear(message);
+    }
+
     function hear(message: Obj) {
       if (terminal) return;
       const { id } = message;
@@ -444,17 +553,41 @@ export function createCodexTurn(binary: string): CodexTurn {
         if (!waiter) return;
         waiters.delete(id);
         if (message.error) {
-          if (waiter.method === 'turn/start') turnSettled = true;
+          if (waiter.method === startMethod && !compactTurnId) turnSettled = true;
           waiter.reject(new Error(`Codex ${waiter.method}: ${str(obj(message.error).message) || 'request failed'}`));
-        } else waiter.resolve(obj(message.result));
+        } else {
+          waiter.resolve(obj(message.result));
+          if (waiter.method === 'thread/compact/start') {
+            compactAcknowledged = true;
+            if (compactTurnId) identifyTurn(compactTurnId);
+          }
+        }
         return;
       }
       const params = obj(message.params);
-      if (rpcId(id) && (!isApproval(method) || stopped || !sentTurn || params.threadId !== threadId))
-        return rejectRequest(id, method);
+      if (rpcId(id)) {
+        // Never answer a replay, even if its ID is no longer waiting for a reply.
+        if (seenRequests.has(id)) return;
+        if (!isInteractive(method) || stopped || !sentTurn || params.threadId !== threadId)
+          return rejectRequest(id, method);
+      }
       if (!sentTurn || params.threadId !== threadId) return;
       const resolved = method === 'serverRequest/resolved';
-      const eventTurn = method === 'turn/completed' ? obj(params.turn).id : params.turnId;
+      const startsTurn = method === 'turn/started' && !rpcId(id);
+      const eventTurn = startsTurn || method === 'turn/completed' ? obj(params.turn).id : params.turnId;
+      if (command?.kind === 'review' && startsTurn && typeof eventTurn === 'string' && eventTurn) {
+        if (!reviewActiveTurnId) {
+          reviewActiveTurnId = eventTurn;
+          if (stopped) interrupt();
+        }
+        return;
+      }
+      if (!turnId && command?.kind === 'compact' && startsTurn && typeof eventTurn === 'string' && eventTurn) {
+        // Compact returns only an acknowledgment. Use the start event, never a stray completion, for its ID.
+        compactTurnId ||= eventTurn;
+        if (compactAcknowledged) identifyTurn(compactTurnId);
+        return;
+      }
       if (!resolved && !str(eventTurn)) {
         if (rpcId(id)) rejectRequest(id, method);
         return;
@@ -466,15 +599,15 @@ export function createCodexTurn(binary: string): CodexTurn {
         return;
       }
       if (resolved && rpcId(params.requestId)) {
-        const item = answers.get(params.requestId);
-        if (item && answers.delete(params.requestId) && !stopped) closeApproval(item, false);
+        const pending = pendingRequests.get(params.requestId);
+        if (pending && pendingRequests.delete(params.requestId) && !stopped) closeApproval(pending.item, false);
         return;
       }
       if (eventTurn !== turnId) {
         if (rpcId(id)) rejectRequest(id, method);
         return;
       }
-      if (rpcId(id)) void approve(id, method, params).catch((error: unknown) => finish(err(error)));
+      if (rpcId(id)) void handleRequest(id, method, params).catch((error: unknown) => finish(err(error)));
       else notification(method, params);
     }
 
@@ -493,15 +626,17 @@ export function createCodexTurn(binary: string): CodexTurn {
       ),
     );
     lines.on('line', (line: string) => {
-      if (!line.trim() || (terminal && (!turnId || turnSettled))) return;
+      if (!line.trim() || (terminal && (turnSettled || (!turnId && !compactAcknowledged)))) return;
       try {
         const message = obj(JSON.parse(line));
         if (!terminal) return hear(message);
-        // Keep reading during cleanup, but only use a matching confirmation that the turn ended.
+        // Cleanup only uses lifecycle notifications for the thread and turn we started.
         const params = obj(message.params);
-        if (message.method === 'turn/completed' && params.threadId === threadId && obj(params.turn).id === turnId) {
-          turnSettled = true;
-        }
+        if (rpcId(message.id) || params.threadId !== threadId) return;
+        const eventTurn = str(obj(params.turn).id);
+        if (!eventTurn) return;
+        if (!turnId && compactAcknowledged && message.method === 'turn/started') turnId = eventTurn;
+        if (message.method === 'turn/completed' && eventTurn === turnId) turnSettled = true;
       } catch (error) {
         finish(new Error(`Could not process a Codex event: ${err(error).message}`));
       }
@@ -524,21 +659,55 @@ export function createCodexTurn(binary: string): CodexTurn {
       });
       send({ method: 'initialized' });
       const config = obj((await request('config/read', { cwd: folder, includeLayers: false })).config);
-      checkTools(config);
+      checkCodexConfig(config);
       // Codex merges config tables, so an empty table does not disable existing MCP servers.
       const servers = Object.keys(obj(config.mcp_servers));
       const full = access === 'full';
       const approvalPolicy = full ? 'never' : 'on-request';
       const sandbox = full ? 'danger-full-access' : 'read-only';
       const sandboxPolicy = full ? { type: 'dangerFullAccess' } : { type: 'readOnly', networkAccess: false };
+      let pickedModel = model === CODEX_DEFAULT_MODEL ? undefined : model;
+      const resetModel =
+        !command && sessionId !== null && !pickedModel && previousModel && previousModel !== CODEX_DEFAULT_MODEL;
+      const resetEffort =
+        !command &&
+        !effort &&
+        (resetModel ||
+          (sessionId !== null && (previousEffort || (pickedModel !== undefined && pickedModel !== previousModel))) ||
+          (sessionId === null && pickedModel));
+      const configuredEffort = model === CODEX_DEFAULT_MODEL ? str(config.model_reasoning_effort) : '';
+      let list: Obj | undefined;
+      if ((resetModel && !str(config.model)) || (resetEffort && !configuredEffort)) {
+        list = { data: await modelPages(request) };
+      }
+      if (resetModel) {
+        pickedModel = defaultModel(config, list);
+        if (!pickedModel) throw new Error('Codex did not report its configured default model.');
+      }
+      const effortModel = pickedModel ?? defaultModel(config, list);
+      const listedModel = Array.isArray(list?.data)
+        ? list.data.find((entry) => obj(entry).model === effortModel)
+        : undefined;
+      const turnEffort =
+        effort || (resetEffort ? configuredEffort || str(obj(listedModel).defaultReasoningEffort) : '');
+      const mentions = new Set([...text.matchAll(/(?:^|[^\w$])\$([\w-]+)/g)].map((match) => match[1]));
+      const skills =
+        !command && mentions.size
+          ? enabledSkills(await request('skills/list', { cwds: [folder], forceReload: true }), folder)
+          : [];
+      const skillInputs = skills
+        .filter(({ name }) => mentions.has(name) && skills.filter((skill) => skill.name === name).length === 1)
+        .map(({ name, path }) => ({ type: 'skill', name, path }));
+      if (stopped || terminal) return;
       const options = {
         cwd: folder,
         config: servers.length
           ? { mcp_servers: Object.fromEntries(servers.map((name) => [name, { enabled: false }])) }
           : undefined,
-        // On resume, let Codex restore the saved model and provider. Only an unwritten legacy
-        // thread needs its old model supplied explicitly when starting over.
-        model: sessionId === null && model !== CODEX_DEFAULT_MODEL ? model : undefined,
+        // Resume natively first, so the saved provider and history are not replaced.
+        model: sessionId === null ? pickedModel : undefined,
+        // Native slash methods have no tier field; set it on the thread opened for that command.
+        serviceTier: command ? serviceTier : undefined,
         approvalPolicy,
         approvalsReviewer: 'user',
         sandbox,
@@ -575,19 +744,39 @@ export function createCodexTurn(binary: string): CodexTurn {
       onSession(threadId, newRollout);
       if (stopped || terminal) return;
       sentTurn = true;
-      const started = await request('turn/start', {
-        threadId,
-        input: [{ type: 'text', text, text_elements: [] }],
-        effort: effort || null,
-        approvalPolicy,
-        sandboxPolicy,
-      });
+      if (command?.kind === 'compact') {
+        await request(startMethod, { threadId });
+        return;
+      }
+      const started = await request(
+        startMethod,
+        command?.kind === 'review'
+          ? {
+              threadId,
+              target: command.target,
+              delivery: 'inline',
+            }
+          : {
+              threadId,
+              input: [
+                ...(imagePaths ?? []).map((path) => ({ type: 'localImage', path })),
+                ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+                ...skillInputs,
+              ],
+              effort: turnEffort || undefined,
+              model: sessionId !== null && pickedModel !== opened.model ? pickedModel : undefined,
+              serviceTierForTurn: serviceTier,
+              approvalPolicy,
+              sandboxPolicy,
+            },
+      );
       if (terminal) return;
-      turnId = str(obj(started.turn).id);
-      if (!turnId) throw new Error('Codex did not return a turn ID.');
-      clearTimeout(bootTimer);
-      if (stopped) interrupt();
-      for (const message of early.splice(0)) hear(message);
+      if (command?.kind === 'review' && started.reviewThreadId !== threadId) {
+        throw new Error('Codex did not start the review in this thread.');
+      }
+      const startedTurnId = str(obj(started.turn).id);
+      if (!startedTurnId) throw new Error('Codex did not return a turn ID.');
+      identifyTurn(startedTurnId);
     }
     void start().catch((error: unknown) => finish(err(error)));
 

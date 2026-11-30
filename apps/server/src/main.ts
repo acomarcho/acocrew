@@ -5,12 +5,14 @@ import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createCodexCatalog } from './codex-catalog.ts';
 import { createCodexTurn, findCodex } from './codex.ts';
 import { openDb } from './db.ts';
 import { startServer } from './server.ts';
 
 const home = realpathSync(homedir());
 const codex = await findCodex();
+const catalog = codex ? createCodexCatalog(codex, home) : undefined;
 // PORT and ACOCREW_DB let a second copy (for example one being developed) run next to the one people use.
 // ACOCREW_HTTPS=1 is for a copy that people reach through an https address (a tunnel in front of it).
 // Logging in then only works over https, and on localhost.
@@ -37,6 +39,15 @@ const { port, close } = await startServer(Number(process.env.PORT) || SERVER_POR
   secret,
   https: process.env.ACOCREW_HTTPS === '1',
   web,
+  codexModels: catalog?.models,
+  codexCommands:
+    catalog &&
+    (async (cwd) => {
+      const skills = await catalog.skills(cwd);
+      return skills
+        .filter((skill) => skills.filter(({ name }) => name === skill.name).length === 1)
+        .map(({ name, description }) => ({ name, description, hint: '', skill: true, trigger: '$' }));
+    }),
   codexTurn: codex ? createCodexTurn(codex) : undefined,
 });
 console.log(`acocrew server listening on http://127.0.0.1:${port}${web ? ' (with the built web app)' : ''}`);

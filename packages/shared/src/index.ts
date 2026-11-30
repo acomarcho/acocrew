@@ -37,6 +37,9 @@ export type Thread = {
   effort: string;
   context: string;
   fast: boolean;
+  codexStandard?: boolean;
+  // User message timestamp through which Codex has started or dropped every queued reply.
+  codexSettledAt?: number;
   access: Access;
   status: Status;
   // The worktree this thread works in. Null when it works right in the repository folder.
@@ -56,8 +59,10 @@ export type Thread = {
   people: string[];
   // The automation that started this thread. Null when a person did, or when that automation is deleted.
   automationId: string | null;
-  // How many tokens the conversation took up in Claude's latest call. Null until Claude has answered once.
+  // How many tokens the conversation took up in the latest model call. Null before the first usage report.
   contextUsed: number | null;
+  // The context window size reported by Codex. Claude uses its model settings instead.
+  contextCapacity: number | null;
   // What Claude is waiting on in the background right now, in its own words. Not stored.
   tasks: string[];
   // Since when Claude has been busy in this thread without a break. Null when it is not. Not stored.
@@ -88,12 +93,15 @@ export const tagsIn = (text: string) =>
     .filter((_, i) => i % 2)
     .map((tag) => tag.slice(1).toLowerCase());
 
-// A multiple-choice question Claude asks the user.
+// A question an agent asks the user.
 export type Question = {
   question: string;
   header: string;
   multiSelect: boolean;
   options: { label: string; description: string }[];
+  // Codex keys answers by native ID and may require one of the listed choices.
+  id?: string;
+  allowText?: boolean;
 };
 
 export type Todo = { id: string; subject: string; status: string };
@@ -146,6 +154,8 @@ export type Model = {
   bigContext: boolean;
   fast: boolean;
   efforts: string[];
+  defaultEffort?: string;
+  imageInput?: boolean;
   window: number | null;
 };
 
@@ -332,6 +342,8 @@ export type NewMessage = {
   effort: string;
   context: string;
   fast: boolean;
+  // With Fast off, Codex inherits its native tier unless Standard was explicitly picked.
+  codexStandard?: boolean;
   access: Access;
 };
 // `from`: the thread gets its own new worktree, on a new branch that starts from this branch.
@@ -358,7 +370,7 @@ export type Answer = { toolId: string; decision: (typeof DECISIONS)[number]; ans
 
 // Something Claude runs when a message starts with `/name`. `hint` says what may follow the name.
 // A skill is also picked up when `/name` comes later in the message. Other commands are not.
-export type Command = { name: string; description: string; hint: string; skill: boolean };
+export type Command = { name: string; description: string; hint: string; skill: boolean; trigger?: '/' | '$' };
 
 // What an admin fills in to make an account.
 export type NewUser = { username: string; name: string };

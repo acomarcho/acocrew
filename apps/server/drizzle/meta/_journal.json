@@ -113,6 +113,20 @@
       "when": 1795866902928,
       "tag": "0015_codex_pending_rollout",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1796006154083,
+      "tag": "0016_codex_context_capacity",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1796007605402,
+      "tag": "0017_codex_speed_and_queue",
+      "breakpoints": true
     }
   ]
 }
