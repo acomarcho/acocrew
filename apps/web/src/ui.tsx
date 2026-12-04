@@ -9,6 +9,7 @@ import {
   type Access,
   type Channel,
   type Command,
+  type McpServer,
   type Model,
   type NewMessage,
   type Person,
@@ -50,6 +51,7 @@ import {
   MoreHorizontal,
   Paperclip,
   Pin,
+  Plug,
   Plus,
   Search,
   Settings as Cog,
@@ -87,6 +89,7 @@ import {
   logOut,
   needsYou,
   pinThread,
+  reconnectMcp,
   renameThread,
   request,
   retitleThread,
@@ -1084,6 +1087,76 @@ export function PinButton({ thread, className = '' }: { thread: Thread; classNam
     >
       <Pin size={16} className={pinned ? 'fill-current' : ''} />
     </button>
+  );
+}
+
+// How each state of an MCP server reads, and the color of its dot.
+const MCP_STATES: Record<McpServer['status'], { text: string; dot: string }> = {
+  connected: { text: 'Connected', dot: 'bg-emerald-500' },
+  failed: { text: 'Failed', dot: 'bg-rose-500' },
+  'needs-auth': { text: 'Needs sign-in', dot: 'bg-amber-500' },
+  pending: { text: 'Connecting', dot: 'bg-muted-foreground' },
+  disabled: { text: 'Off', dot: 'bg-muted-foreground' },
+};
+
+// Tries the MCP servers that failed in the thread's Claude process again, and lists how each one is doing then.
+// One that is down takes up to 30 seconds to give up, so the list waits for all of them.
+export function McpButton({ thread }: { thread: Thread }) {
+  const [open, setOpen] = useState(false);
+  const [servers, setServers] = useState<McpServer[] | null | undefined>();
+  const [error, setError] = useState('');
+  const reconnect = () => {
+    setOpen(true);
+    setServers(undefined);
+    setError('');
+    reconnectMcp(thread.id).then(setServers, (err: Error) => setError(err.message));
+  };
+  const waiting = servers === undefined && !error;
+  return (
+    <div className="relative shrink-0">
+      <button
+        type="button"
+        aria-label="Reconnect MCP servers"
+        title="Reconnect MCP servers"
+        onClick={reconnect}
+        className="grid size-9 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+      >
+        <Plug size={16} />
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute top-full right-0 z-50 mt-1 w-72 rounded-lg border border-border bg-card p-3 text-sm text-foreground shadow-xl">
+            <div className="mb-2 font-semibold">MCP servers</div>
+            {waiting && (
+              <p className="flex items-center gap-2 text-muted-foreground">
+                <LoaderCircle size={14} className="animate-spin" />
+                Trying failed servers again…
+              </p>
+            )}
+            {error && <p className="text-rose-500">{error}</p>}
+            {servers === null && (
+              <p className="text-muted-foreground">
+                Claude is not running in this thread right now. Your next message starts it, and it connects to every
+                server again.
+              </p>
+            )}
+            <ul className="space-y-1.5">
+              {servers?.map((server) => (
+                <li key={server.name} title={server.error}>
+                  <div className="flex items-center gap-2">
+                    <span className={`size-2 shrink-0 rounded-full ${MCP_STATES[server.status].dot}`} />
+                    <span className="min-w-0 flex-1 truncate">{server.name}</span>
+                    <span className="text-xs text-muted-foreground">{MCP_STATES[server.status].text}</span>
+                  </div>
+                  {server.error && <p className="ml-4 truncate text-xs text-rose-500">{server.error}</p>}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </>
+      )}
+    </div>
   );
 }
 
