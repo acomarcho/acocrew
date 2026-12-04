@@ -360,6 +360,14 @@ export type Answer = { toolId: string; decision: (typeof DECISIONS)[number]; ans
 // A skill is also picked up when `/name` comes later in the message. Other commands are not.
 export type Command = { name: string; description: string; hint: string; skill: boolean };
 
+// An MCP server the thread's Claude process uses (Slack, Atlassian and so on), and whether Claude can reach it now.
+// `error` says why it could not, when it failed.
+export type McpServer = {
+  name: string;
+  status: 'connected' | 'failed' | 'needs-auth' | 'pending' | 'disabled';
+  error?: string;
+};
+
 // What an admin fills in to make an account.
 export type NewUser = { username: string; name: string };
 // What the server made for an account an admin added or reset. It is said once, in the answer to that admin.

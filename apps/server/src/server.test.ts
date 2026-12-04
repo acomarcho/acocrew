@@ -20,6 +20,7 @@ import {
   type FolderList,
   type GithubAccount,
   type Item,
+  type McpServer,
   type Me,
   type Model,
   type Person,
@@ -94,6 +95,12 @@ const NAME = '📝 Create note-taking feature';
 // folder that the repository also has under the same name (`concise-mode`), one from a plugin, and built-ins.
 const COMMANDS = JSON.parse(readFileSync(new URL('./fixtures/commands.json', import.meta.url), 'utf8'));
 
+// What a real Claude process said about its MCP servers once it had tried them all (`mcpServerStatus()`).
+// Slack is marked failed here, as it is when a connector drops.
+const MCP_STATUS: McpServer[] = JSON.parse(
+  readFileSync(new URL('./fixtures/mcp-status.json', import.meta.url), 'utf8'),
+);
+
 // What a real CLIProxyAPI with OpenCode Go in it answered at `/v1/models?client_version=1`, cut down to the
 // fields of each model that matter here, and the model ids in it, sorted. Its config names each model's levels.
 const PROXY_LIST = readFileSync(new URL('./fixtures/proxy-models.json', import.meta.url), 'utf8');
@@ -137,6 +144,11 @@ function fakeClaude(script: Line[], naming: Line[] = []) {
   const releases: (() => void)[] = [];
   // Set to make Claude fail the next time it is asked what it can run.
   let listing: Error | undefined;
+  // MCP servers that are back up, so trying them again works. Every name Claude was asked to try again.
+  const reachable = new Set<string>();
+  const reconnected: string[] = [];
+  // Set to make trying a server again take until it is let go, like a server that is slow to answer.
+  let reconnecting: Promise<void> | undefined;
   let closed = 0;
   let interrupted = 0;
   let abandoned = 0;
@@ -153,9 +165,18 @@ function fakeClaude(script: Line[], naming: Line[] = []) {
     // Plain words instead of an open conversation: the one question the server asks is what to name a thread.
     if (typeof prompt === 'string') {
       named.push({ prompt, options });
-      return Object.assign(name(), { close() {}, async interrupt() {}, supportedCommands: async () => [] });
+      return Object.assign(name(), {
+        close() {},
+        async interrupt() {},
+        supportedCommands: async () => [],
+        mcpServerStatus: async () => [],
+        async reconnectMcpServer() {},
+      });
     }
     calls.push(options);
+    // Each process reaches its MCP servers on its own. Like the real thing, trying a server again throws when it
+    // still cannot be reached.
+    const mcp = structuredClone(MCP_STATUS);
     const abort = new AbortController();
     const users = prompt[Symbol.asyncIterator]();
     let kill = () => {};
@@ -231,6 +252,18 @@ function fakeClaude(script: Line[], naming: Line[] = []) {
         if (failure) throw failure;
         return COMMANDS;
       },
+      async mcpServerStatus() {
+        if (dead) throw new Error('Query closed');
+        return structuredClone(mcp);
+      },
+      async reconnectMcpServer(name: string) {
+        reconnected.push(name);
+        await reconnecting;
+        const server = mcp.find((s) => s.name === name);
+        if (!server) throw new Error(`Server not found: ${name}`);
+        if (!reachable.has(name)) throw new Error(server.error);
+        Object.assign(server, { status: 'connected', error: undefined });
+      },
     });
   };
 
@@ -250,6 +283,13 @@ function fakeClaude(script: Line[], naming: Line[] = []) {
     said,
     pause,
     failListing: () => void (listing = new Error('Claude is not logged in')),
+    reachable,
+    reconnected,
+    holdReconnect() {
+      let release = () => {};
+      reconnecting = new Promise<void>((resolve) => (release = resolve));
+      return release;
+    },
     closed: () => closed,
     interrupted: () => interrupted,
     abandoned: () => abandoned,
@@ -1602,6 +1642,55 @@ test('a Claude process with nothing to do for ten minutes is closed, and the nex
   await tab.status(thread.id, 'working');
   await tab.status(thread.id, 'done');
   expect(claude.calls[1]).toMatchObject({ resume: SESSION });
+});
+
+const reconnect = async (thread: Thread) =>
+  (await (await post(`/api/threads/${thread.id}/mcp`, {})).json()) as { servers: McpServer[] | null };
+
+test("the MCP servers that failed in a thread's Claude process are tried again, and each one's state comes back", async () => {
+  const tab = await connect();
+  const thread = await startThread('make notes');
+  await tab.status(thread.id, 'done');
+  claude.reachable.add('claude.ai Slack');
+
+  const { servers } = await reconnect(thread);
+  // Only the failed ones: one that needs a login, or already works, is left alone.
+  expect(claude.reconnected).toEqual(['atlassian', 'claude.ai Slack']);
+  expect(servers?.map(({ name, status }) => `${name}: ${status}`)).toEqual([
+    'plugin:figma:figma: needs-auth',
+    'atlassian: failed',
+    'browse: connected',
+    'treg: connected',
+    'claude.ai Slack: connected',
+    'claude.ai Gmail: connected',
+  ]);
+  expect(servers?.find((s) => s.name === 'atlassian')?.error).toContain('timed out');
+  // The same process carries on: nothing was restarted.
+  expect(claude.calls).toHaveLength(1);
+  expect(claude.closed()).toBe(0);
+});
+
+test('with no Claude process running in the thread there is nothing to reconnect, and the answer says so', async () => {
+  const tab = await connect();
+  const thread = await startThread('make notes');
+  await tab.status(thread.id, 'done');
+  await post(`/api/threads/${thread.id}/stop`, {});
+
+  expect(await reconnect(thread)).toEqual({ servers: null });
+  expect(claude.reconnected).toEqual([]);
+});
+
+test('a thread stopped while its MCP servers are being tried again answers that Claude is not running', async () => {
+  const tab = await connect();
+  const thread = await startThread('make notes');
+  await tab.status(thread.id, 'done');
+  const release = claude.holdReconnect();
+
+  const answer = reconnect(thread);
+  await vi.waitFor(() => expect(claude.reconnected).toHaveLength(2));
+  await post(`/api/threads/${thread.id}/stop`, {});
+  release();
+  expect(await answer).toEqual({ servers: null });
 });
 
 const commands = (from: string) => ask(`${COMMANDS_PATH}?${from}`);

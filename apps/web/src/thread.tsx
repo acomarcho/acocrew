@@ -68,6 +68,7 @@ import {
   FileChip,
   Picture,
   PinButton,
+  McpButton,
   ThreadMenu,
   Segments,
   StatusBadge,
@@ -629,6 +630,7 @@ export function ThreadView({ thread, channel }: { thread: Thread; channel: Chann
             <div className="truncate font-mono text-xs text-muted-foreground">{thread.path ?? channel.path}</div>
           </div>
           <ShareButton thread={thread} />
+          {thread.agent !== 'codex' && <McpButton thread={thread} />}
           <PinButton thread={thread} />
           <ThreadMenu thread={thread} />
           <StatusBadge status={thread.status} />
