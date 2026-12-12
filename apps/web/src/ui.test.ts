@@ -1,6 +1,6 @@
 import type { Model } from '@acocrew/shared';
 import { expect, test } from 'vite-plus/test';
-import { agentName, nearestEffort, NEW_THREAD, newThreadSettings, sends } from './ui';
+import { agentName, fitSettings, nearestEffort, NEW_THREAD, newThreadSettings, sends } from './ui';
 
 // A key press in a message box, as the browser reports it.
 const press = (key: string, held: { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean } = {}) => ({
@@ -101,4 +101,23 @@ test('a new Codex thread starts on Codex’s default model and its effort, apart
   expect(newThreadSettings({ ...codex, codexSettings: { model: 'retired' } }, CODEX).model).toBe('gpt-6.3-astra');
   expect(agentName('codex')).toBe('Codex');
   expect(agentName('claude')).toBe('Claude');
+});
+
+test('what is sent fits the model: a speed it lacks runs at standard, a level it lacks as the closest one', () => {
+  // Picked on GPT 6.2 Sol; then the thread moved to GPT 6.3 Astra, which has no Ultrafast.
+  const picked = {
+    model: 'gpt-6.3-astra',
+    effort: 'ultra',
+    serviceTier: 'ultrafast',
+    access: 'ask',
+    context: '200k',
+    fast: false,
+  } as const;
+  expect(fitSettings(picked, CODEX[0])).toMatchObject({ effort: 'ultra', serviceTier: null });
+  expect(fitSettings({ ...picked, serviceTier: 'priority' }, CODEX[0]).serviceTier).toBe('priority');
+  // GPT-5.5 stops at Extra high.
+  const legacy = { ...CODEX[0], id: 'gpt-5.5', efforts: ['low', 'medium', 'high', 'xhigh'] };
+  expect(fitSettings({ ...picked, model: 'gpt-5.5' }, legacy).effort).toBe('xhigh');
+  // Claude's models have no speeds, so nothing is sent for one.
+  expect(fitSettings({ ...NEW_THREAD, serviceTier: 'priority' }, undefined).serviceTier).toBeNull();
 });

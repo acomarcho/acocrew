@@ -529,7 +529,7 @@ function Reply({
       commands={commands}
       canSendEmpty={questions?.canSend}
       textOnly={Boolean(questions)}
-      onSend={async (message) => {
+      onSend={async (message, settings) => {
         onSend();
         // While Claude has a question open, the message box answers it.
         if (questions) return questions.send(message.text);

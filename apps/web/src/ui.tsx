@@ -2,6 +2,7 @@
 import {
   ACCESS,
   CONTEXTS,
+  CLAUDE_EFFORTS,
   EFFORTS,
   MODELS,
   VISIBILITY,
@@ -571,9 +572,13 @@ const CODEX_ACCESS = ACCESS.map((option) =>
   option.id === 'full' ? { ...option, hint: 'Codex acts without asking' } : option,
 );
 
-// The speed picked, if the model offers it. Otherwise standard speed.
-const speedOf = (model: Model | undefined, serviceTier?: string | null) =>
-  model?.speeds?.some((speed) => speed.id === serviceTier) ? serviceTier! : null;
+// The settings as they run on `model`: a level picked before the model changed (by a teammate, or in the list) runs as
+// the closest one it has, and a speed it does not offer as standard speed. The pickers show these, and they are sent.
+export const fitSettings = (settings: Settings, model?: Model): Settings => ({
+  ...settings,
+  effort: model ? nearestEffort(model.efforts, settings.effort) : settings.effort,
+  serviceTier: model?.speeds?.some((speed) => speed.id === settings.serviceTier) ? settings.serviceTier : null,
+});
 
 // What a new thread starts with. A Codex one starts on Codex's default model (listed first) and its effort.
 export function newThreadSettings(draft: Draft, codexModels: Model[]): Settings {
@@ -582,8 +587,8 @@ export function newThreadSettings(draft: Draft, codexModels: Model[]): Settings 
   const model = codexModels.find((option) => option.id === picked.model) ?? codexModels[0];
   return {
     model: model?.id ?? '',
-    effort: nearestEffort(model?.efforts ?? [], picked.effort ?? model?.defaultEffort ?? 'medium'),
-    serviceTier: speedOf(model, picked.serviceTier),
+    effort: picked.effort ?? model?.defaultEffort ?? 'medium',
+    serviceTier: picked.serviceTier ?? null,
     access: picked.access ?? 'ask',
     context: '200k',
     fast: false,
@@ -608,7 +613,8 @@ type ComposerProps = {
   onSettings?: (settings: Settings) => void;
   agent?: Thread['agent'];
   blocked?: boolean;
-  onSend: (message: Box) => Promise<unknown>;
+  // Gets the settings as they will run: fitted to the model, as the pickers show them.
+  onSend: (message: Box, settings: Settings) => Promise<unknown>;
   // What Claude can run, suggested while a `/name` is being typed.
   commands: Command[];
   // Send works with an empty box too (a picked answer to a question needs no typing).
@@ -712,15 +718,16 @@ export function Composer({
   }, []);
   const models = useApp((state) => (codex ? state.codexModels : state.models));
   const model = models.find((option) => option.id === settings.model);
-  // A model the list does not have (a proxy model while the proxy is away) keeps every level on offer.
-  const efforts = EFFORTS.filter((option) => model?.efforts.includes(option.id) ?? true);
+  // A model the list does not have (a proxy model while the proxy is away) keeps every level Claude has on offer.
+  const efforts = EFFORTS.filter((option) => (model?.efforts ?? CLAUDE_EFFORTS).includes(option.id));
+  const fitted = fitSettings(settings, model);
   // The text stays in the box until the server has taken it, so a failed send loses nothing.
   const submit = async () => {
     if (!ready) return;
     setSending(true);
     setError('');
     try {
-      await onSend({ text: clean, images, files });
+      await onSend({ text: clean, images, files }, fitted);
       onChange((value) => ({
         text: '',
         images: value.images.filter((id) => !images.includes(id)),
@@ -826,7 +833,7 @@ export function Composer({
               const picked = models.find((option) => option.id === id)!;
               // A model that says which effort it starts with starts there.
               const effort = picked.defaultEffort ?? nearestEffort(picked.efforts, settings.effort);
-              onSettings({ ...settings, model: id, effort, serviceTier: speedOf(picked, settings.serviceTier) });
+              onSettings({ ...settings, model: id, effort });
             }}
           />
         )}
@@ -836,7 +843,7 @@ export function Composer({
           <Picker
             icon={<Brain size={14} />}
             // A level saved before the model's levels were known shows as the one that will run.
-            value={model ? nearestEffort(model.efforts, settings.effort) : settings.effort}
+            value={fitted.effort}
             options={efforts}
             onChange={(effort) => onSettings({ ...settings, effort })}
             menuClass="-left-20 sm:left-0"
@@ -867,7 +874,7 @@ export function Composer({
         {onSettings && Boolean(model?.speeds?.length) && (
           <Picker
             icon={<Zap size={14} className={settings.serviceTier ? 'text-primary' : ''} />}
-            value={settings.serviceTier ?? SPEEDS[0].id}
+            value={fitted.serviceTier ?? SPEEDS[0].id}
             options={[SPEEDS[0], ...model!.speeds!]}
             onChange={(speed) => onSettings({ ...settings, serviceTier: speed === SPEEDS[0].id ? null : speed })}
             menuClass="-left-36 sm:left-0"
@@ -1056,7 +1063,7 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
         settings={settings}
         onSettings={(settings) => edit(codex ? { codexSettings: settings } : { settings })}
         commands={commands}
-        onSend={async (message) => {
+        onSend={async (message, settings) => {
           const where = fresh ? { from } : { path };
           const thread = await createThread({ channelId, visibility, ...where, ...message, ...settings, agent });
           if (codex) dropDraft(draftId);

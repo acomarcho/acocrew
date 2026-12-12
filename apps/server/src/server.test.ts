@@ -3242,6 +3242,10 @@ test('offers Codex’s own models when the CLI is available, separately from the
   expect(allThreads()).toEqual([]);
   expect(turn).not.toHaveBeenCalled();
   expect(proxyAsked).toHaveLength(before);
+  // Ultra is Codex's alone. Claude Code would quietly run at its default level instead.
+  expect(await create({ ...HAIKU, effort: 'ultra' }).then((res) => res.json())).toEqual({
+    error: 'Claude does not support the ultra effort setting.',
+  });
   expect(((await create(HAIKU).then((res) => res.json())) as Thread).agent).toBe('claude');
 });
 
