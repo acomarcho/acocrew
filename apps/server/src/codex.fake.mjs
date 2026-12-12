@@ -160,7 +160,6 @@ input.on('line', (line) => {
       }
       if (scenario === 'mcp-config') config.mcp_servers = { personal: { command: '/bin/false' } };
       if (scenario === 'hooks-config') config.features.hooks = true;
-      if (scenario === 'configured-model') config.model = 'gpt-6-sol';
       if (scenario === 'shell-config') config.shell_environment_policy.include_only = [];
       return send(response(id, { config, origins: {} }));
     }

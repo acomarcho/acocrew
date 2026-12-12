@@ -745,10 +745,9 @@ async function ask<T>(binary: string, path: string, read: Read<T>) {
   }
 }
 
-// Every model Codex lists, its default first: the one Codex's settings name, or else the one Codex calls default.
-// Only the effort levels acocrew has a name for are offered.
+// Every model Codex lists, the one Codex calls its default first. Only the effort levels acocrew has a name for are
+// offered.
 const listModels: Read<Model[]> = async (request) => {
-  const config = obj((await request('config/read', { includeLayers: false })).config);
   const data: Obj[] = [];
   let cursor = '';
   do {
@@ -756,10 +755,8 @@ const listModels: Read<Model[]> = async (request) => {
     data.push(...list(page.data));
     cursor = str(page.nextCursor);
   } while (cursor);
-  const fallback = data.find((model) => model.isDefault === true)?.model;
-  const chosen = data.some((model) => model.model === config.model) ? config.model : fallback;
   const known = new Set(EFFORTS.map((option) => option.id));
-  const isDefault = (model: Obj) => Number(model.model === chosen);
+  const isDefault = (model: Obj) => Number(model.isDefault === true);
   return data
     .toSorted((a, b) => isDefault(b) - isDefault(a))
     .map((model) => ({
