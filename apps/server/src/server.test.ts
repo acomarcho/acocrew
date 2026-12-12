@@ -3246,7 +3246,10 @@ test('offers Codex’s own models when the CLI is available, separately from the
   expect(await create({ ...HAIKU, effort: 'ultra' }).then((res) => res.json())).toEqual({
     error: 'Claude does not support the ultra effort setting.',
   });
-  expect(((await create(HAIKU).then((res) => res.json())) as Thread).agent).toBe('claude');
+  // A speed is Codex's alone too. Claude has fast mode instead.
+  const claude = (await create({ ...HAIKU, serviceTier: 'priority' }).then((res) => res.json())) as Thread;
+  expect(claude.agent).toBe('claude');
+  expect(db.select().from(threads).where(eq(threads.id, claude.id)).get()?.serviceTier).toBeNull();
 });
 
 test('Codex creates, asks permission across WebSocket reconnect, and resumes after a server restart', async () => {

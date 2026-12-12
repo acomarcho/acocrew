@@ -730,7 +730,8 @@ export function createRunner(
       addItem(threadId, { ...item, at: nextAt() });
       if (!people.includes(userId)) people.push(userId);
       db.update(threads)
-        .set({ model, effort, context, fast, serviceTier, access, people })
+        // Only Codex has service tiers.
+        .set({ model, effort, context, fast, serviceTier: agent === 'codex' ? serviceTier : null, access, people })
         .where(eq(threads.id, threadId))
         .run();
       if (agent === 'codex') return sendCodex(threadId, message);

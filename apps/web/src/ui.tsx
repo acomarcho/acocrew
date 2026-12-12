@@ -574,11 +574,15 @@ const CODEX_ACCESS = ACCESS.map((option) =>
 
 // The settings as they run on `model`: a level picked before the model changed (by a teammate, or in the list) runs as
 // the closest one it has, and a speed it does not offer as standard speed. The pickers show these, and they are sent.
-export const fitSettings = (settings: Settings, model?: Model): Settings => ({
-  ...settings,
-  effort: model ? nearestEffort(model.efforts, settings.effort) : settings.effort,
-  serviceTier: model?.speeds?.some((speed) => speed.id === settings.serviceTier) ? settings.serviceTier : null,
-});
+// A model the list does not know (yet) keeps both as they are.
+export const fitSettings = (settings: Settings, model?: Model): Settings =>
+  model
+    ? {
+        ...settings,
+        effort: nearestEffort(model.efforts, settings.effort),
+        serviceTier: model.speeds?.some((speed) => speed.id === settings.serviceTier) ? settings.serviceTier : null,
+      }
+    : settings;
 
 // What a new thread starts with. A Codex one starts on Codex's default model (listed first) and its effort.
 export function newThreadSettings(draft: Draft, codexModels: Model[]): Settings {
@@ -873,7 +877,7 @@ export function Composer({
         {/* Codex's faster service tiers, next to standard speed. */}
         {onSettings && Boolean(model?.speeds?.length) && (
           <Picker
-            icon={<Zap size={14} className={settings.serviceTier ? 'text-primary' : ''} />}
+            icon={<Zap size={14} className={fitted.serviceTier ? 'text-primary' : ''} />}
             value={fitted.serviceTier ?? SPEEDS[0].id}
             options={[SPEEDS[0], ...model!.speeds!]}
             onChange={(speed) => onSettings({ ...settings, serviceTier: speed === SPEEDS[0].id ? null : speed })}

@@ -1,4 +1,4 @@
-import type { Model } from '@acocrew/shared';
+import { MODELS, type Model } from '@acocrew/shared';
 import { expect, test } from 'vite-plus/test';
 import { agentName, fitSettings, nearestEffort, NEW_THREAD, newThreadSettings, sends } from './ui';
 
@@ -118,6 +118,8 @@ test('what is sent fits the model: a speed it lacks runs at standard, a level it
   // GPT-5.5 stops at Extra high.
   const legacy = { ...CODEX[0], id: 'gpt-5.5', efforts: ['low', 'medium', 'high', 'xhigh'] };
   expect(fitSettings({ ...picked, model: 'gpt-5.5' }, legacy).effort).toBe('xhigh');
-  // Claude's models have no speeds, so nothing is sent for one.
-  expect(fitSettings({ ...NEW_THREAD, serviceTier: 'priority' }, undefined).serviceTier).toBeNull();
+  // Claude's models have no speeds, so none is sent for one.
+  expect(fitSettings({ ...NEW_THREAD, serviceTier: 'priority' }, MODELS[0]).serviceTier).toBeNull();
+  // A model the browser has not heard of keeps what the thread had: the server knows better.
+  expect(fitSettings({ ...picked, serviceTier: 'priority' }, undefined)).toMatchObject({ serviceTier: 'priority' });
 });
