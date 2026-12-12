@@ -378,7 +378,8 @@ export async function createApp({
   // The models a thread can run on, for the model picker.
   app.get(MODELS_PATH, async (c) => {
     if (c.req.query('agent') !== 'codex') return c.json(await proxy.models());
-    return (codex?.models() ?? Promise.resolve([])).then(
+    if (!codex) return c.json([]);
+    return codex.models().then(
       (models) => c.json(models),
       (err) => refuse(c, err),
     );

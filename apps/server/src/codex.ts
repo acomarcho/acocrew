@@ -765,17 +765,17 @@ const listModels: Read<Model[]> = async (request) => {
     .toSorted((a, b) => isDefault(b) - isDefault(a))
     .map((model) => ({
       id: str(model.model),
-      name: str(model.displayName) || str(model.model),
+      name: str(model.displayName),
       hint: [isDefault(model) && 'Default.', str(model.description)].filter(Boolean).join(' '),
       bigContext: false,
       fast: false,
       efforts: list(model.supportedReasoningEfforts)
         .map((option) => str(option.reasoningEffort))
         .filter((id) => known.has(id)),
-      defaultEffort: str(model.defaultReasoningEffort) || undefined,
+      defaultEffort: str(model.defaultReasoningEffort),
       speeds: list(model.serviceTiers).map((tier) => ({
         id: str(tier.id),
-        name: str(tier.name) || str(tier.id),
+        name: str(tier.name),
         hint: str(tier.description),
       })),
       window: null,
@@ -787,7 +787,7 @@ const listCommands: Read<Command[]> = async (request, folder) => {
   const { data } = await request('skills/list', { cwds: [folder] });
   const skills = list(data)
     .flatMap((entry) => list(entry.skills))
-    .filter((skill) => skill.enabled === true && str(skill.name));
+    .filter((skill) => skill.enabled === true);
   const unique = skills.filter((skill, at) => skills.findIndex((other) => other.name === skill.name) === at);
   const listed = unique.map(({ name, description }) => ({
     name: str(name),
