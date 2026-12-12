@@ -499,6 +499,8 @@ export async function createApp({
       effort: message.effort,
       context: message.context,
       fast: message.fast,
+      // Only Codex has service tiers.
+      serviceTier: agent === 'codex' ? (message.serviceTier ?? null) : null,
       access: message.access,
       status: 'working' as const,
       createdBy: userId,

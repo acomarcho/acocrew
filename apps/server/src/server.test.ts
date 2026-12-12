@@ -3250,6 +3250,9 @@ test('offers Codex’s own models when the CLI is available, separately from the
   const claude = (await create({ ...HAIKU, serviceTier: 'priority' }).then((res) => res.json())) as Thread;
   expect(claude.agent).toBe('claude');
   expect(db.select().from(threads).where(eq(threads.id, claude.id)).get()?.serviceTier).toBeNull();
+  // The new thread says its speed right away, so a quick reply cannot fall back to standard speed.
+  const fast = (await create({ ...CODEX_START, serviceTier: 'priority' }).then((res) => res.json())) as Thread;
+  expect(fast.serviceTier).toBe('priority');
 });
 
 test('Codex creates, asks permission across WebSocket reconnect, and resumes after a server restart', async () => {
