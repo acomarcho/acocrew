@@ -17,6 +17,7 @@ import {
   type FolderList,
   type GithubAccount,
   type Item,
+  type McpServer,
   type Me,
   type Model,
   type NewAutomation,
@@ -379,6 +380,9 @@ export const pinThread = (threadId: string, pinned: boolean) => request(`/api/th
 export const renameThread = (threadId: string, title: string) => request(`/api/threads/${threadId}/title`, { title });
 export const retitleThread = (threadId: string) => request(`/api/threads/${threadId}/retitle`, {});
 export const deleteThread = (threadId: string) => request(`/api/threads/${threadId}/delete`, {});
+// Tries the MCP servers that failed in the thread's Claude process again. Null: no process runs right now.
+export const reconnectMcp = (threadId: string) =>
+  request<{ servers: McpServer[] | null }>(`/api/threads/${threadId}/mcp`, {}).then((res) => res.servers);
 
 // Who sees the thread: private or public, and one person it is shared with or no longer. Only whoever
 // started it can. The thread changes when the server says so.

@@ -4,6 +4,7 @@ import {
   type Answer,
   type Command,
   type Item,
+  type McpServer,
   type NewMessage,
   type Status,
   type Thread,
@@ -45,6 +46,8 @@ export type QueryFn = (params: {
   close(): void;
   interrupt(): Promise<unknown>;
   supportedCommands(): Promise<{ name: string; description: string; argumentHint: string; builtin?: boolean }[]>;
+  mcpServerStatus(): Promise<McpServer[]>;
+  reconnectMcpServer(name: string): Promise<void>;
 };
 
 type Tool = Extract<Item, { kind: 'tool' }>;
@@ -784,6 +787,21 @@ export function createRunner(
         await Promise.race([session.running.then((running) => running.interrupt()).catch(() => {}), giveUp]);
       }
       kill(session);
+    },
+
+    // Tries again to reach every MCP server that failed in the thread's Claude process, all at once, since one that
+    // is down takes 30 seconds to give up. Gives back how each server is doing afterwards. Null when no process
+    // runs: the next message starts one, and it connects to every server afresh.
+    async reconnect(threadId: string): Promise<McpServer[] | null> {
+      const session = sessions.get(threadId);
+      // A process that was stopped before it started never comes.
+      const running = await session?.running.catch(() => null);
+      if (!running) return null;
+      const failed = (await running.mcpServerStatus()).filter((server) => server.status === 'failed');
+      await Promise.allSettled(failed.map((server) => running.reconnectMcpServer(server.name)));
+      // The process may have been stopped or closed while it waited.
+      if (sessions.get(threadId) !== session) return null;
+      return (await running.mcpServerStatus()).map(({ name, status, error }) => ({ name, status, error }));
     },
 
     // End work quietly before deleting a thread or shutting down the server.

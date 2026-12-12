@@ -949,6 +949,9 @@ export async function createApp({
     return c.json({ ok: true });
   });
 
+  // Tries the MCP servers that failed in the thread's Claude process again, and says how each one is now.
+  app.post('/api/threads/:id/mcp', async (c) => c.json({ servers: await runner.reconnect(c.get('thread').id) }));
+
   // What the message box suggests after a `/`: what Claude can run where the thread works, or in the
   // channel's repository for a thread that has not been started yet.
   app.get(COMMANDS_PATH, async (c) => {
