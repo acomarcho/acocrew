@@ -15,7 +15,8 @@ export type Draft = {
   // works and who sees it.
   channelId?: string;
   agent?: Thread['agent'];
-  codexSettings?: Pick<Settings, 'access' | 'effort'>;
+  // What was picked while Codex was the agent. Kept apart, since Claude's models and levels are not Codex's.
+  codexSettings?: Partial<Settings>;
   place?: string;
   from?: string;
   path?: string;

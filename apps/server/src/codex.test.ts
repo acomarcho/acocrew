@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, test, vi } from 'vite-plus/test';
-import { CODEX_DEFAULT_MODEL, CodexTeardownError, createCodexTurn, findCodex, type CodexTurn } from './codex.ts';
+import { CodexTeardownError, createCodex, createCodexTurn, findCodex, type CodexTurn } from './codex.ts';
 
 type TurnParams = Parameters<CodexTurn>[0];
 type Wire = {
@@ -17,7 +17,7 @@ type Wire = {
   env?: Record<string, string | boolean>;
   argv?: string[];
 };
-const model = CODEX_DEFAULT_MODEL;
+const model = 'gpt-5.6-luna';
 const threadId = '019fed00-0000-7000-8000-000000000001';
 const turnId = '019fed00-0000-7000-8000-000000000002';
 const binary = fileURLToPath(new URL('./codex.fake.mjs', import.meta.url));
@@ -39,6 +39,7 @@ async function fixture(scenario: string, cli = binary) {
   const stop = new AbortController();
   const sessions: [string | null, string | undefined][] = [];
   const updates: { item: Item; save: boolean }[] = [];
+  const usage: [number, number | null][] = [];
   const run = createCodexTurn(cli);
   const call = (params?: Partial<TurnParams>) =>
     run({
@@ -46,7 +47,9 @@ async function fixture(scenario: string, cli = binary) {
       model,
       sessionId: null,
       text: 'hello',
+      images: [],
       effort: 'high',
+      serviceTier: null,
       access: 'ask',
       signal: stop.signal,
       onSession: (id, path) => {
@@ -58,6 +61,9 @@ async function fixture(scenario: string, cli = binary) {
       onApproval: async () => {
         throw new Error('Unexpected approval');
       },
+      onUsage: (used, window) => {
+        usage.push([used, window]);
+      },
       ...params,
     });
   const wire = async (): Promise<Wire[]> => {
@@ -68,7 +74,7 @@ async function fixture(scenario: string, cli = binary) {
       .filter(Boolean)
       .map((line) => JSON.parse(line));
   };
-  return { call, wire, home, cwd, stop, sessions, updates };
+  return { call, wire, home, cwd, stop, sessions, updates, usage };
 }
 
 const method = (wire: Wire[], name: string) => wire.find((line) => line.method === name);
@@ -112,6 +118,7 @@ test('uses the local Codex home and proxy, then saves the native ID, text and to
   expect(method(wire, 'initialize')?.params).toMatchObject({ capabilities: { experimentalApi: true } });
   expect(method(wire, 'thread/start')?.params).toEqual({
     cwd: f.cwd,
+    model,
     approvalPolicy: 'on-request',
     approvalsReviewer: 'user',
     sandbox: 'read-only',
@@ -120,7 +127,9 @@ test('uses the local Codex home and proxy, then saves the native ID, text and to
   expect(method(wire, 'turn/start')?.params).toEqual({
     threadId,
     input: [{ type: 'text', text: 'hello', text_elements: [] }],
+    model,
     effort: 'high',
+    serviceTier: null,
     approvalPolicy: 'on-request',
     sandboxPolicy: { type: 'readOnly', networkAccess: false },
   });
@@ -137,7 +146,106 @@ test('uses the local Codex home and proxy, then saves the native ID, text and to
     { save: true, item: { name: 'Command', output: 'hello\n', done: true, failed: false } },
     { save: true, item: { name: 'File changes', done: true, failed: true } },
   ]);
+  expect(f.usage).toEqual([[14_428, 258_400]]);
   expectExited(wire);
+});
+
+test('each turn carries its own model, effort, speed and images, which hold until the next turn says otherwise', async () => {
+  const f = await fixture('normal');
+  const image = 'data:image/png;base64,iVBORw0KGgo=';
+  await expect(
+    f.call({ images: [image], model: 'gpt-6.2-sol', effort: 'ultra', serviceTier: 'ultrafast' }),
+  ).resolves.toBe('completed');
+  await expect(f.call({ sessionId: threadId, text: '', images: [image], serviceTier: null })).resolves.toBe(
+    'completed',
+  );
+  const [first, second] = (await f.wire()).filter((line) => line.method === 'turn/start').map((line) => line.params);
+  expect(first).toMatchObject({
+    input: [
+      { type: 'text', text: 'hello', text_elements: [] },
+      { type: 'image', url: image },
+    ],
+    model: 'gpt-6.2-sol',
+    effort: 'ultra',
+    serviceTier: 'ultrafast',
+  });
+  // Standard speed is said out loud: Codex keeps a thread's last tier otherwise.
+  expect(second).toMatchObject({ input: [{ type: 'image', url: image }], model, effort: 'high', serviceTier: null });
+});
+
+test('/compact summarizes the thread instead of starting a turn, and says so like Claude does', async () => {
+  const f = await fixture('normal');
+  await expect(f.call({ sessionId: threadId, text: '/compact' })).resolves.toBe('completed');
+  const wire = await f.wire();
+  expect(method(wire, 'thread/compact/start')?.params).toEqual({ threadId });
+  expect(method(wire, 'turn/start')).toBeUndefined();
+  expect(f.updates).toMatchObject([
+    { save: true, item: { kind: 'notice', text: 'Codex summarized the earlier conversation.' } },
+  ]);
+  expect(f.usage).toEqual([[4_790, 258_400]]);
+  expectExited(wire);
+});
+
+test('lists every page of models with the default first, and skills once each with /compact', async () => {
+  const f = await fixture('normal');
+  const codex = createCodex(binary, f.cwd);
+  const models = await codex.models();
+  expect(models.map((option) => option.id)).toEqual([
+    'gpt-6.3-astra',
+    'gpt-6.2-sol',
+    'gpt-6.2-astra',
+    'gpt-6.1-terra',
+    'gpt-6.1-sol',
+    'gpt-6-astra',
+    'gpt-6-sol',
+    'gpt-6-luna',
+    'gpt-5.6-sol',
+    'gpt-5.6-terra',
+    'gpt-5.6-luna',
+    'gpt-5.5',
+  ]);
+  expect(models[0]).toEqual({
+    id: 'gpt-6.3-astra',
+    name: 'GPT 6.3 Astra',
+    hint: 'Default. GPT-6.3 Astra for complex coding and professional work.',
+    bigContext: false,
+    fast: false,
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    defaultEffort: 'medium',
+    speeds: [{ id: 'priority', name: 'Fast', hint: '2x speed, increased usage' }],
+    window: null,
+  });
+  expect(models[1].speeds?.map((speed) => speed.name)).toEqual(['Fast', 'Ultrafast']);
+  expect(models.at(-1)).toMatchObject({ hint: 'Legacy coding model.', efforts: ['low', 'medium', 'high', 'xhigh'] });
+  const commands = await codex.commands(f.cwd);
+  expect(commands.map(({ name, skill }) => [name, skill])).toEqual([
+    ['compact', false],
+    ['acowork', true],
+    ['agent-browser', true],
+    ['fresh-reviewer-loop', true],
+    ['logbook', true],
+    ['imagegen', true],
+    ['skill-installer', true],
+  ]);
+  // Asked again soon, the same answers are kept rather than starting Codex again.
+  await codex.models();
+  await codex.commands(f.cwd);
+  const wire = await f.wire();
+  expect(wire.filter((line) => line.method === 'model/list').map((line) => line.params)).toEqual([
+    {},
+    { cursor: '5' },
+    { cursor: '10' },
+  ]);
+  expect(method(wire, 'skills/list')?.params).toEqual({ cwds: [f.cwd] });
+  expect(wire.filter((line) => line.method === 'initialize')).toHaveLength(2);
+  expectExited(wire);
+});
+
+test('the model Codex is set to use comes first when it is listed', async () => {
+  const f = await fixture('configured-model');
+  const [first, ...rest] = await createCodex(binary, f.cwd).models();
+  expect(first).toMatchObject({ id: 'gpt-6-sol', hint: 'Default. GPT-6 Sol Codex model.' });
+  expect(rest.find((option) => option.id === 'gpt-6.3-astra')?.hint).not.toMatch(/^Default/);
 });
 
 test('disables each configured MCP server for both new and resumed threads', async () => {
@@ -163,9 +271,9 @@ test('resumes the same native thread using a fresh child and never reuses transc
   const f = await fixture('normal');
   await expect(f.call()).resolves.toBe('completed');
   const first = messages(f.updates).at(-1)?.item;
-  await expect(
-    f.call({ sessionId: threadId, model: 'legacy-model', access: 'full', effort: '', text: 'follow-up' }),
-  ).resolves.toBe('completed');
+  await expect(f.call({ sessionId: threadId, access: 'full', effort: '', text: 'follow-up' })).resolves.toBe(
+    'completed',
+  );
   const wire = await f.wire();
   expect(wire.filter((line) => line.method === 'thread/start')).toHaveLength(1);
   expect(f.sessions).toEqual([

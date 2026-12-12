@@ -37,6 +37,8 @@ export type Thread = {
   effort: string;
   context: string;
   fast: boolean;
+  // The faster service tier a Codex thread runs at (see `Model`). Null for standard speed, and for Claude.
+  serviceTier: string | null;
   access: Access;
   status: Status;
   // The worktree this thread works in. Null when it works right in the repository folder.
@@ -56,8 +58,10 @@ export type Thread = {
   people: string[];
   // The automation that started this thread. Null when a person did, or when that automation is deleted.
   automationId: string | null;
-  // How many tokens the conversation took up in Claude's latest call. Null until Claude has answered once.
+  // How many tokens the conversation took up in the agent's latest call. Null until it has answered once.
   contextUsed: number | null;
+  // How many tokens the model keeps in view, as Codex says. Null for Claude, where the model and `context` decide.
+  contextWindow: number | null;
   // What Claude is waiting on in the background right now, in its own words. Not stored.
   tasks: string[];
   // Since when Claude has been busy in this thread without a break. Null when it is not. Not stored.
@@ -125,19 +129,21 @@ export type Item = { id: string; at: number; parent?: string } & (
   | { kind: 'todos'; todos: Todo[] }
 );
 
-// How hard a model thinks, from least to most. These are the levels Claude Code can ask for.
+// How hard a model thinks, from least to most. Claude Code can ask for all but `ultra`, which only Codex has.
 export const EFFORTS = [
   { id: 'low', name: 'Low', hint: 'Quick answers' },
   { id: 'medium', name: 'Medium', hint: 'Everyday work' },
   { id: 'high', name: 'High', hint: 'Thinks harder' },
   { id: 'xhigh', name: 'Extra high', hint: 'Thinks a lot harder' },
   { id: 'max', name: 'Max', hint: 'Slowest, most careful' },
+  { id: 'ultra', name: 'Ultra', hint: 'Thinks the longest and hands parts of the work to helpers' },
 ];
 
 // `bigContext`: the model can run with the 1M context window. `fast`: it has fast mode. `efforts`: the ids of the
-// `EFFORTS` it has, none when how hard it thinks cannot be set. `window`: how many tokens it keeps in view, for a
-// model that has one size only (a proxy model whose size the proxy knows). Null for Claude's own models, where the
-// thread's `context` picks the size.
+// `EFFORTS` it has, none when how hard it thinks cannot be set. `defaultEffort`: the one it starts with, when the
+// model says. `speeds`: the faster service tiers a Codex model offers on top of standard speed. `window`: how many
+// tokens it keeps in view, for a model that has one size only (a proxy model whose size the proxy knows). Null for
+// Claude's own models, where the thread's `context` picks the size.
 // A setting the picked model does not have is not offered, and is ignored when Claude starts.
 export type Model = {
   id: string;
@@ -146,10 +152,13 @@ export type Model = {
   bigContext: boolean;
   fast: boolean;
   efforts: string[];
+  defaultEffort?: string;
+  speeds?: { id: string; name: string; hint: string }[];
   window: number | null;
 };
 
-const ALL_EFFORTS = EFFORTS.map((effort) => effort.id);
+// The levels Claude Code accepts. It ignores any other, so only these are offered for Claude.
+export const CLAUDE_EFFORTS = EFFORTS.map((effort) => effort.id).filter((id) => id !== 'ultra');
 
 // Claude's own models, run with the server machine's Claude login. Any other model a thread uses comes from the
 // model proxy (see `ProxySettings`): Claude Code runs as always, but talks to the proxy instead of Anthropic.
@@ -160,7 +169,7 @@ export const MODELS: Model[] = [
     hint: 'Most capable',
     bigContext: true,
     fast: true,
-    efforts: ALL_EFFORTS,
+    efforts: CLAUDE_EFFORTS,
     window: null,
   },
   {
@@ -169,7 +178,7 @@ export const MODELS: Model[] = [
     hint: 'Balanced',
     bigContext: true,
     fast: false,
-    efforts: ALL_EFFORTS,
+    efforts: CLAUDE_EFFORTS,
     window: null,
   },
   {
@@ -178,7 +187,7 @@ export const MODELS: Model[] = [
     hint: 'Fastest',
     bigContext: false,
     fast: false,
-    efforts: ALL_EFFORTS,
+    efforts: CLAUDE_EFFORTS,
     window: null,
   },
 ];
@@ -191,9 +200,12 @@ export const CONTEXTS = [
 // A token count the way it is shown: 182000 is "182K".
 const short = new Intl.NumberFormat('en', { notation: 'compact' });
 export const tokens = (count: number) => short.format(count);
-// The size these settings give. A model with a size of its own has that one. A model without the 1M window has the
-// standard one, whatever was picked. `models` are the ones known: Claude's, and the proxy's once it has said.
-export function contextWindow({ model, context }: { model: string; context: string }, models: Model[] = MODELS) {
+// The size these settings give. The size Codex reported for a thread comes first. A model with a size of its own has
+// that one. A model without the 1M window has the standard one, whatever was picked. `models` are the ones known:
+// Claude's, and the proxy's once it has said.
+type Sized = { model: string; context: string; contextWindow?: number | null };
+export function contextWindow({ model, context, contextWindow: reported }: Sized, models: Model[] = MODELS) {
+  if (reported) return reported;
   const spec = models.find((option) => option.id === model);
   if (spec?.window) return spec.window;
   const picked = CONTEXTS.find((option) => spec?.bigContext && option.id === context);
@@ -322,7 +334,8 @@ export const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 export const FILE_MAX_BYTES = 100 * 1024 * 1024;
 export const fileName = (id: string) => id.slice(37);
 
-// `fast` turns on fast mode: quicker answers at a higher price.
+// `fast` turns on Claude's fast mode: quicker answers at a higher price. `serviceTier` is the same for Codex: one of
+// the model's `speeds`, or null for standard speed.
 // `images` and `files` are ids of what was uploaded before. A message needs words, something attached, or both.
 export type NewMessage = {
   text: string;
@@ -332,6 +345,7 @@ export type NewMessage = {
   effort: string;
   context: string;
   fast: boolean;
+  serviceTier?: string | null;
   access: Access;
 };
 // `from`: the thread gets its own new worktree, on a new branch that starts from this branch.

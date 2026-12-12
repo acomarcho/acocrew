@@ -29,6 +29,7 @@ import type { Hub } from './hub.ts';
 import type { Files } from './files.ts';
 import type { Images } from './images.ts';
 import { throughProxy, type Proxy } from './proxy.ts';
+import { remember } from './remember.ts';
 
 // How the model proxy is set up right now, and how many tokens one of its models keeps in view.
 type ProxyNow = { read(): Proxy; windowOf(model: string): number | null };
@@ -477,6 +478,13 @@ export function createRunner(
     if (session) kill(session);
   }
 
+  // Other files are put in the folder the agent works in, and the words end with where they are.
+  function withFiles(text: string, fileIds: string[], folder: string) {
+    const paths = fileIds.length ? files.copyTo(folder, fileIds) : [];
+    const listed = paths.length ? ['Attached files:', ...paths.map((path) => `- ${path}`)].join('\n') : '';
+    return [text, listed].filter(Boolean).join('\n\n');
+  }
+
   function savePartial(threadId: string, session: CodexSession) {
     for (const item of session.live.values()) addItem(threadId, item);
     session.live.clear();
@@ -498,17 +506,34 @@ export function createRunner(
     const { signal } = session.abort;
     try {
       while (!signal.aborted && session.input.length) {
-        const { text, model, effort, access } = session.input.shift()!;
-        const { path, repo, sessionId, pendingRollout } = folderAndSession(threadId);
-        const result = await runTurn({
-          cwd: path ?? repo,
-          sessionId,
-          pendingRollout,
+        const {
           text,
+          images: imageIds,
+          files: fileIds,
           model,
           effort,
+          serviceTier = null,
+          access,
+        } = session.input.shift()!;
+        const { path, repo, sessionId, pendingRollout } = folderAndSession(threadId);
+        const folder = path ?? repo;
+        const result = await runTurn({
+          cwd: folder,
+          sessionId,
+          pendingRollout,
+          text: withFiles(text, fileIds, folder),
+          images: imageIds.map((id) => {
+            const { type, file } = images.find(id)!;
+            return `data:${type};base64,${readFileSync(file, 'base64')}`;
+          }),
+          model,
+          effort,
+          serviceTier,
           access,
           signal,
+          onUsage(used, window) {
+            setThread(threadId, { contextUsed: used, contextWindow: window }, false);
+          },
           onSession(id, pendingRollout) {
             db.update(threads)
               .set({ sessionId: id, codexPendingRollout: pendingRollout ?? null })
@@ -648,7 +673,6 @@ export function createRunner(
       asked.close();
     }
   }
-  const asked = new Map<string, { at: number; list: Promise<Command[]> }>();
 
   // Threads that were in the middle of something when the server last stopped. Claude waiting for an answer
   // counts: nobody can give it any more.
@@ -674,19 +698,21 @@ export function createRunner(
     setThread,
 
     // What a message can ask Claude to run with `/name` when Claude works in this folder.
-    commands(folder: string) {
-      const known = asked.get(folder);
-      if (known && Date.now() - known.at < COMMANDS_MS) return known.list;
-      const list = ask(folder);
-      asked.set(folder, { at: Date.now(), list });
-      // A failed try is not kept, so the next request asks again.
-      list.catch(() => asked.delete(folder));
-      return list;
-    },
+    commands: remember(COMMANDS_MS, ask),
 
     // Saves the user's message and hands it to Claude. If Claude is busy, it picks the message up when it can.
     send(threadId: string, message: NewMessage, userId: string) {
-      const { text, images: imageIds, files: fileIds, model, effort, context, fast, access } = message;
+      const {
+        text,
+        images: imageIds,
+        files: fileIds,
+        model,
+        effort,
+        context,
+        fast,
+        serviceTier = null,
+        access,
+      } = message;
       const { agent, people } = db
         .select({ agent: threads.agent, people: threads.people })
         .from(threads)
@@ -703,12 +729,12 @@ export function createRunner(
       } as const;
       addItem(threadId, { ...item, at: nextAt() });
       if (!people.includes(userId)) people.push(userId);
-      if (agent === 'codex') {
-        setThread(threadId, { people }, false);
-        sendCodex(threadId, message);
-        return;
-      }
-      db.update(threads).set({ model, effort, context, fast, access, people }).where(eq(threads.id, threadId)).run();
+      db.update(threads)
+        // Only Codex has service tiers.
+        .set({ model, effort, context, fast, serviceTier: agent === 'codex' ? serviceTier : null, access, people })
+        .where(eq(threads.id, threadId))
+        .run();
+      if (agent === 'codex') return sendCodex(threadId, message);
       try {
         // The model, reasoning level, context window and fast mode are fixed when a process starts. A change
         // takes a fresh process, which would kill whatever the current one is doing, so it only happens when
@@ -730,10 +756,7 @@ export function createRunner(
           };
           return { type: 'image' as const, source };
         });
-        // Other files are put in the folder Claude works in, and the words end with where they are.
-        const paths = fileIds.length ? files.copyTo(session.folder, fileIds) : [];
-        const listed = paths.length ? ['Attached files:', ...paths.map((path) => `- ${path}`)].join('\n') : '';
-        const said = [text, listed].filter(Boolean).join('\n\n');
+        const said = withFiles(text, fileIds, session.folder);
         const words = said ? [{ type: 'text' as const, text: said }] : [];
         session.input.push({
           type: 'user',

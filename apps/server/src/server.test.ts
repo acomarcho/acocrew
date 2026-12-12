@@ -61,7 +61,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, onTestFinished, tes
 import { WebSocket } from 'ws';
 import { FIRST_ADMIN } from './auth.ts';
 import { CHECK_MS } from './automations.ts';
-import { CODEX_DEFAULT_MODEL, CodexTeardownError, createCodexTurn, type CodexTurn } from './codex.ts';
+import { CODEX_DEFAULT_MODEL, CodexTeardownError, createCodex, createCodexTurn, type CodexTurn } from './codex.ts';
 import * as gitModule from './git.ts';
 import { openDb, type Db } from './db.ts';
 import { createProxy, PROXY_DEFAULTS } from './proxy.ts';
@@ -387,7 +387,7 @@ let sockets: WebSocket[];
 let gh = GH;
 
 // Starts (or restarts) the server with a Claude that plays `script`.
-async function serve(script: Line[], naming?: Line[], codex: Pick<Deps, 'codexTurn'> = {}) {
+async function serve(script: Line[], naming?: Line[], codex: Pick<Deps, 'codex'> = {}) {
   await server?.close();
   claude = fakeClaude(script, naming);
   server = await startServer(0, { db, query: claude.query, home, images, worktrees, secret: 'test', gh, ...codex }); // 0 = any free port
@@ -3138,7 +3138,8 @@ test("the model picker offers Claude's models and then the proxy's, and only Cla
     window: 1_000_000,
   });
   // Each model has the levels the proxy names for it, in order, and only ones Claude Code can ask for: MiniMax M3's
-  // "none" is not one of them, and the MiMo models cannot be told how hard to think at all.
+  // "none" and Kimi K3's "ultra" (a Codex level) are not among them, and the MiMo models cannot be told how hard to
+  // think at all.
   const efforts = Object.fromEntries(list.map((model) => [model.id, model.efforts]));
   expect(efforts).toMatchObject({
     'claude-opus-5-5': ['low', 'medium', 'high', 'xhigh', 'max'],
@@ -3165,14 +3166,18 @@ test("the model picker offers Claude's models and then the proxy's, and only Cla
   expect((await proxySettings(await ask(PROXY_PATH))).error).toBe('Nothing answers at http://127.0.0.1:1.');
 });
 
-const CODEX_MESSAGE = { ...HAIKU, model: CODEX_DEFAULT_MODEL, context: '200k', effort: 'medium', access: 'ask' };
+const CODEX_MESSAGE = { ...HAIKU, model: 'gpt-5.6-luna', context: '200k', effort: 'medium', access: 'ask' };
 const CODEX_START = { ...CODEX_MESSAGE, agent: 'codex' };
 const CODEX_SESSION = '8eca93b4-0ee0-4fd1-9517-27f87c92347f';
+const FAKE_CODEX = fileURLToPath(new URL('./codex.fake.mjs', import.meta.url));
+// Codex as the server gets it: this turn, and the models and skills of the stand-in App Server.
+const withCodex = (turn: CodexTurn): Pick<Deps, 'codex'> => ({ codex: { ...createCodex(FAKE_CODEX, home), turn } });
 
 function codexFixture() {
   const approvals: (Answer | null)[] = [];
-  const turn = vi.fn<CodexTurn>(async ({ access, sessionId, text, onSession, onApproval, onItem, signal }) => {
+  const turn = vi.fn<CodexTurn>(async ({ access, sessionId, text, onSession, onApproval, onItem, onUsage, signal }) => {
     if (!sessionId) onSession(CODEX_SESSION);
+    onUsage(14_428, 258_400);
     if (!sessionId && access === 'ask') {
       const item = {
         id: 'codex-approval',
@@ -3201,7 +3206,7 @@ function codexFixture() {
   return { approvals, turn };
 }
 
-test('offers the Codex default when the CLI is available, separately from the Claude model list', async () => {
+test('offers Codex’s own models when the CLI is available, separately from the Claude model list', async () => {
   const models = (query = '') => ask(`${MODELS_PATH}${query}`).then((res) => res.json()) as Promise<Model[]>;
   const channel = await addChannel();
   const create = (settings: object) =>
@@ -3215,41 +3220,44 @@ test('offers the Codex default when the CLI is available, separately from the Cl
   expect(await models('?agent=codex')).toEqual([]);
   expect((await create(CODEX_START)).status).toBe(400);
   const { turn } = codexFixture();
-  await serve(TWO_TURNS, undefined, { codexTurn: turn });
+  await serve(TWO_TURNS, undefined, withCodex(turn));
   expect(await models()).toEqual(available);
   const before = proxyAsked.length;
-  expect(await models('?agent=codex')).toEqual([
-    {
-      id: CODEX_DEFAULT_MODEL,
-      name: 'Codex default',
-      hint: 'Uses the model configured in Codex',
-      bigContext: false,
-      fast: false,
-      efforts: ['low', 'medium', 'high', 'xhigh'],
-      window: null,
-    },
-  ]);
-  const image = await uploaded();
-  const file = await sent();
+  const offered = await models('?agent=codex');
+  expect(offered).toHaveLength(12);
+  expect(offered[0]).toMatchObject({ id: 'gpt-6.3-astra', hint: expect.stringMatching(/^Default\./) });
   for (const settings of [
     { agent: 'other' },
     { model: HAIKU.model },
     { context: '1m' },
     { fast: true },
-    { effort: 'max' },
-    { images: [image] },
-    { files: [file] },
+    { model: 'gpt-5.5', effort: 'max' },
+    { serviceTier: 'ultrafast' },
+    { serviceTier: 1 },
+    // Codex compacts on its own terms. Anything sent along would make it an ordinary paid prompt instead.
+    { text: '/compact keep the API notes' },
+    { text: '/compact', images: [await uploaded()] },
   ])
     expect((await create({ ...CODEX_START, ...settings })).status, JSON.stringify(settings)).toBe(400);
   expect(allThreads()).toEqual([]);
   expect(turn).not.toHaveBeenCalled();
   expect(proxyAsked).toHaveLength(before);
-  expect(((await create(HAIKU).then((res) => res.json())) as Thread).agent).toBe('claude');
+  // Ultra is Codex's alone. Claude Code would quietly run at its default level instead.
+  expect(await create({ ...HAIKU, effort: 'ultra' }).then((res) => res.json())).toEqual({
+    error: 'Claude does not support the ultra effort setting.',
+  });
+  // A speed is Codex's alone too. Claude has fast mode instead.
+  const claude = (await create({ ...HAIKU, serviceTier: 'priority' }).then((res) => res.json())) as Thread;
+  expect(claude.agent).toBe('claude');
+  expect(db.select().from(threads).where(eq(threads.id, claude.id)).get()?.serviceTier).toBeNull();
+  // The new thread says its speed right away, so a quick reply cannot fall back to standard speed.
+  const fast = (await create({ ...CODEX_START, serviceTier: 'priority' }).then((res) => res.json())) as Thread;
+  expect(fast.serviceTier).toBe('priority');
 });
 
 test('Codex creates, asks permission across WebSocket reconnect, and resumes after a server restart', async () => {
   const { turn, approvals } = codexFixture();
-  const config = { codexTurn: turn };
+  const config = withCodex(turn);
   await serve([], NAMING, config);
   const tab = await connect();
   const before = proxyAsked.length;
@@ -3262,7 +3270,8 @@ test('Codex creates, asks permission across WebSocket reconnect, and resumes aft
   expect(reconnect.hello.threads).toContainEqual(expect.objectContaining({ id: thread.id, agent: 'codex' }));
   await reconnect.open(thread.id);
   expect(reconnect.screen(thread.id)).toContain('Approve command asking');
-  expect(await (await commands(`thread=${thread.id}`)).json()).toEqual([]);
+  const offered = (await (await commands(`thread=${thread.id}`)).json()) as Command[];
+  expect(offered.map(({ name }) => name)).toEqual(expect.arrayContaining(['compact', 'acowork', 'logbook']));
   expect((await retitle(thread)).status).toBe(400);
   expect((await rename(thread, 'By hand')).status).toBe(200);
   for (const notSupported of [{ decision: 'always' }, { decision: 'approve', answers: { a: 'b' } }] as const)
@@ -3280,11 +3289,15 @@ test('Codex creates, asks permission across WebSocket reconnect, and resumes aft
     expect.objectContaining({
       cwd: shop,
       text: 'first prompt',
-      model: CODEX_DEFAULT_MODEL,
+      model: 'gpt-5.6-luna',
       access: 'ask',
       effort: 'medium',
     }),
   );
+  expect(reconnect.hello.threads.find(({ id }) => id === thread.id)).toMatchObject({
+    contextUsed: 14_428,
+    contextWindow: 258_400,
+  });
   expect(claude.calls).toEqual([]);
 
   // A fresh app has only the database to recover the Codex session and its saved items from.
@@ -3296,25 +3309,32 @@ test('Codex creates, asks permission across WebSocket reconnect, and resumes aft
   );
   await after.open(thread.id);
   expect(after.items(thread.id)).toContainEqual(expect.objectContaining({ by: 'codex', text: 'Codex: first prompt' }));
-  const image = await uploaded();
-  for (const settings of [
-    { agent: 'claude' },
-    { model: 'other' },
-    { context: '1m' },
-    { fast: true },
-    { effort: 'high' },
-    { access: 'full' },
-    { images: [image] },
-  ])
+  for (const settings of [{ agent: 'claude' }, { model: 'other' }, { context: '1m' }, { fast: true }])
     expect((await say(thread, 'rejected', { ...CODEX_MESSAGE, ...settings })).status, JSON.stringify(settings)).toBe(
       400,
     );
   expect(turn).toHaveBeenCalledTimes(1);
   expect(after.screen(thread.id)).not.toContain('message: rejected');
-  expect((await say(thread, 'second prompt', CODEX_MESSAGE)).status).toBe(200);
+  // Like a Claude reply, a Codex reply can pick other settings and carry images and files.
+  const image = await uploaded();
+  const file = await sent();
+  const picked = { model: 'gpt-6.2-sol', effort: 'ultra', serviceTier: 'ultrafast', access: 'full' } as const;
+  const second = { ...CODEX_MESSAGE, ...picked, images: [image], files: [file] };
+  expect((await say(thread, 'second prompt', second)).status).toBe(200);
   await after.status(thread.id, 'done');
-  expect(turn).toHaveBeenNthCalledWith(2, expect.objectContaining({ sessionId: CODEX_SESSION, text: 'second prompt' }));
-  expect(after.items(thread.id)).toContainEqual(expect.objectContaining({ by: 'codex', text: 'Codex: second prompt' }));
+  expect(turn).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({
+      sessionId: CODEX_SESSION,
+      text: `second prompt\n\nAttached files:\n- .attachments/${file}`,
+      images: [expect.stringMatching(/^data:image\/png;base64,/)],
+      ...picked,
+    }),
+  );
+  expect(db.select().from(threads).where(eq(threads.id, thread.id)).get()).toMatchObject(picked);
+  expect(after.items(thread.id)).toContainEqual(
+    expect.objectContaining({ by: 'codex', text: expect.stringMatching(/^Codex: second prompt/) }),
+  );
   expect(claude.calls).toEqual([]);
   expect(proxyAsked).toHaveLength(before);
 });
@@ -3338,7 +3358,7 @@ test('opening an active Codex thread returns the latest version of each live ite
     await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
     return 'interrupted';
   };
-  await serve([], undefined, { codexTurn: turn });
+  await serve([], undefined, withCodex(turn));
   const tab = await connect();
   const thread = await startThread('hello', CODEX_START);
   await tab.open(thread.id);
@@ -3360,7 +3380,7 @@ test('revoking a share while its Codex approval arrives cannot authorize the com
     images,
     worktrees,
     secret: 'test',
-    codexTurn: turn,
+    ...withCodex(turn),
   });
   onTestFinished(async () => {
     await close();
@@ -3425,7 +3445,7 @@ test('a request withdrawn by Codex closes its approval and rejects stale browser
     expect(await waiting).toBeNull();
     return 'completed';
   };
-  await serve([], undefined, { codexTurn: turn });
+  await serve([], undefined, withCodex(turn));
   const tab = await connect();
   const thread = await startThread('first prompt', CODEX_START);
   await tab.status(thread.id, 'needs');
@@ -3438,7 +3458,7 @@ test('a request withdrawn by Codex closes its approval and rejects stale browser
 
 test('Codex permission prompts expire after a restart, but the next prompt still resumes the session', async () => {
   const { turn, approvals } = codexFixture();
-  const config = { codexTurn: turn };
+  const config = withCodex(turn);
   await serve([], undefined, config);
   const tab = await connect();
   const thread = await startThread('first prompt', CODEX_START);
@@ -3464,7 +3484,10 @@ test('Codex permission prompts expire after a restart, but the next prompt still
   expect(turn).toHaveBeenNthCalledWith(2, expect.objectContaining({ sessionId: CODEX_SESSION, text: 'continue' }));
 });
 
-test.each([CODEX_DEFAULT_MODEL, 'gpt-5.4'])('Codex recovers an unwritten session with model %s', async (model) => {
+test.each([
+  [CODEX_DEFAULT_MODEL, 'gpt-6.3-astra'],
+  ['gpt-5.5', 'gpt-5.5'],
+])('Codex recovers an unwritten session with model %s', async (model, runsOn) => {
   const cwd = makeRepo(join(home, 'code', `codex-first-turn-crash-${model}`));
   writeFileSync(join(cwd, 'scenario'), 'normal');
   const codexHome = join(cwd, 'codex-home');
@@ -3479,7 +3502,7 @@ test.each([CODEX_DEFAULT_MODEL, 'gpt-5.4'])('Codex recovers an unwritten session
     await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
     return 'interrupted';
   };
-  await serve([], undefined, { codexTurn: turn });
+  await serve([], undefined, withCodex(turn));
   const thread = await startThread('first prompt', {
     ...CODEX_START,
     path: cwd,
@@ -3494,8 +3517,7 @@ test.each([CODEX_DEFAULT_MODEL, 'gpt-5.4'])('Codex recovers an unwritten session
   db.update(threads).set({ model }).where(eq(threads.id, thread.id)).run();
   // Copy SQLite before graceful shutdown can change it, then use the real adapter with the stand-in App Server.
   db = openDb(db.$client.serialize());
-  const binary = fileURLToPath(new URL('./codex.fake.mjs', import.meta.url));
-  await serve([], undefined, { codexTurn: createCodexTurn(binary) });
+  await serve([], undefined, withCodex(createCodexTurn(FAKE_CODEX)));
   const after = await connect();
   expect((await say(thread, 'continue', { ...CODEX_MESSAGE, model })).status).toBe(200);
   await after.status(thread.id, 'done');
@@ -3503,11 +3525,45 @@ test.each([CODEX_DEFAULT_MODEL, 'gpt-5.4'])('Codex recovers an unwritten session
   expect(saved()?.sessionId).not.toBe(CODEX_SESSION);
   const wire = readFileSync(join(cwd, 'wire.jsonl'), 'utf8');
   expect(wire).toContain('"method":"thread/start"');
-  if (model === CODEX_DEFAULT_MODEL) expect(wire).not.toContain('"model":');
-  else expect(wire).toContain(`"model":"${model}"`);
+  // `codex-default` from before models could be picked runs on Codex's default.
+  expect(wire).toContain(`"model":"${runsOn}"`);
+  expect(wire).not.toContain(`"model":"${CODEX_DEFAULT_MODEL}"`);
   expect(wire).not.toContain('"method":"thread/resume"');
   expect(wire).toContain('"text":"continue"');
   expect(wire).not.toContain('"text":"first prompt"');
+});
+
+test('through App Server, a Codex thread sends images, compacts on /compact and shows how full its context is', async () => {
+  const cwd = makeRepo(join(home, 'code', 'codex-app-server'));
+  writeFileSync(join(cwd, 'scenario'), 'normal');
+  mkdirSync(join(cwd, 'codex-home'));
+  vi.stubEnv('CODEX_HOME', join(cwd, 'codex-home'));
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  await serve([], undefined, withCodex(createCodexTurn(FAKE_CODEX)));
+  const tab = await connect();
+  const image = await uploaded();
+  const where = { path: cwd, channelId: (await addChannel(cwd)).id };
+  const thread = await startThread('what is this?', { ...CODEX_START, ...where, access: 'full', images: [image] });
+  await tab.open(thread.id);
+  await tab.status(thread.id, 'done');
+  expect((await say(thread, '/compact', { ...CODEX_MESSAGE, access: 'full' })).status).toBe(200);
+  await tab.shows(thread.id, (screen) => screen.includes('notice: Codex summarized the earlier conversation.'));
+  const row = await tab.status(thread.id, 'done');
+  expect(row).toMatchObject({ contextUsed: 4_790, contextWindow: 258_400 });
+  const wire = readFileSync(join(cwd, 'wire.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  const sent = (name: string) => wire.filter((line) => line.method === name).map((line) => line.params);
+  expect(sent('turn/start')).toMatchObject([
+    {
+      model: 'gpt-5.6-luna',
+      input: [{ type: 'text' }, { type: 'image', url: expect.stringMatching(/^data:image\/png;/) }],
+    },
+  ]);
+  expect(sent('thread/compact/start')).toEqual([{ threadId: expect.any(String) }]);
 });
 
 test.each([false, true])(
@@ -3518,7 +3574,7 @@ test.each([false, true])(
         await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
       throw new CodexTeardownError('Could not confirm that Codex and its commands stopped.');
     };
-    await serve([], undefined, { codexTurn: turn });
+    await serve([], undefined, withCodex(turn));
     const tab = await connect();
     const thread = await startThread('first prompt', CODEX_START);
     if (failed) await tab.status(thread.id, 'failed');
@@ -3542,7 +3598,7 @@ test.each(['browser', 'MCP'])('shutdown waits for a Codex start from %s to roll 
     images,
     worktrees,
     secret: 'test',
-    codexTurn: turn,
+    ...withCodex(turn),
   });
   const initial = await gitModule.listPlaces(channel.path);
   const from = initial.worktrees[0].branch;
@@ -3629,7 +3685,7 @@ test.each(['stop', 'delete'])('Codex %s rejects replies until the running turn e
     await finished;
     return 'interrupted';
   });
-  await serve([], undefined, { codexTurn: turn });
+  await serve([], undefined, withCodex(turn));
   const tab = await connect();
   const thread = await startThread('first prompt', CODEX_START);
   const res = post(`/api/threads/${thread.id}/${action}`);
@@ -3992,7 +4048,7 @@ test('asked for a thread in this worktree, Claude starts it in its own folder, a
 
 test('Codex threads accept direct messages only; MCP and automations default to Claude', async () => {
   const { turn } = codexFixture();
-  await serve(TWO_TURNS, undefined, { codexTurn: turn });
+  await serve(TWO_TURNS, undefined, withCodex(turn));
   const tab = await connect();
   const claudeThread = await startThread('make notes');
   await tab.status(claudeThread.id, 'done');
@@ -4014,7 +4070,7 @@ test('Codex threads accept direct messages only; MCP and automations default to 
 
 test('MCP can start a Codex thread with the caller’s sharing and access, and Codex resumes it', async () => {
   const { turn, approvals } = codexFixture();
-  await serve(TWO_TURNS, undefined, { codexTurn: turn });
+  await serve(TWO_TURNS, undefined, withCodex(turn));
   const jordan = await teammate('jordan', 'Jordan');
   const tab = await connect();
   const caller = await startThread('make notes', { ...HAIKU, access: 'ask' });
@@ -4027,6 +4083,7 @@ test('MCP can start a Codex thread with the caller’s sharing and access, and C
   const child = await tab.status(made.id, 'needs');
   expect(child).toMatchObject({
     ...CODEX_START,
+    model: 'gpt-6.3-astra',
     channelId: caller.channelId,
     createdBy: caller.createdBy,
     visibility: 'private',
@@ -4040,8 +4097,8 @@ test('MCP can start a Codex thread with the caller’s sharing and access, and C
   expect((await say(child, 'keep going', CODEX_MESSAGE)).status).toBe(200);
   await tab.status(child.id, 'done');
   expect(turn.mock.calls.map(([call]) => [call.text, call.sessionId, call.model, call.access])).toEqual([
-    ['check the notes', null, CODEX_DEFAULT_MODEL, 'ask'],
-    ['keep going', CODEX_SESSION, CODEX_DEFAULT_MODEL, 'ask'],
+    ['check the notes', null, 'gpt-6.3-astra', 'ask'],
+    ['keep going', CODEX_SESSION, 'gpt-5.6-luna', 'ask'],
   ]);
   expect(await tools.call('read_thread', { id: child.id })).toMatchObject({
     agent: 'codex',
@@ -4059,7 +4116,7 @@ test('MCP refuses a Codex start when Codex is missing or the supplied settings a
   const copies = git(shop, 'worktree', 'list');
   expect(await start()).toEqual({ error: 'Codex is not installed on this server’s PATH.' });
   const { turn } = codexFixture();
-  await serve(TWO_TURNS, undefined, { codexTurn: turn });
+  await serve(TWO_TURNS, undefined, withCodex(turn));
   expect(await start({ model: HAIKU.model })).toEqual({ error: `${HAIKU.model} is not offered by Codex.` });
   expect(turn).not.toHaveBeenCalled();
   expect(git(shop, 'worktree', 'list')).toBe(copies);

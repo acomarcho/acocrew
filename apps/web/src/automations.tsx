@@ -260,7 +260,7 @@ export function AutomationEditor({ channel, automation, title, onDone, onCancel 
         settings={settings}
         onSettings={setSettings}
         commands={commands}
-        onSend={async ({ text }) => {
+        onSend={async ({ text }, settings) => {
           if (!schedule.days.length) throw new Error('Pick at least one day.');
           if (!from) throw new Error('Pick a branch to start from.');
           const body = { channelId: channel.id, text, from, visibility, ...schedule, ...settings, on: automation?.on };

@@ -1,11 +1,17 @@
 #!/usr/bin/env node
 // A local child speaking the Codex 0.160.0 stdio protocol. No model or network calls.
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
-const scenario = readFileSync('scenario', 'utf8');
+// Without a scenario file (a server asking for models or skills), it plays the normal one and keeps no record.
+const recorded = existsSync('scenario');
+const scenario = recorded ? readFileSync('scenario', 'utf8') : 'normal';
+// What Codex 0.160.0 listed on a real machine (see the fixtures folder). Models come 5 to a page.
+const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
+const models = fixture('codex-models.json');
+const skills = fixture('codex-skills.json');
 const cwd = process.cwd();
 const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
 const threadId = '019fed00-0000-7000-8000-000000000001';
@@ -35,13 +41,18 @@ const patch = {
 const itemEvent = (item, done = false) => ({ item, [done ? 'completedAtMs' : 'startedAtMs']: done ? 2 : 1 });
 const turn = (status, items = [], error = null) => ({ id: turnId, status, items, error });
 const event = (method, params) => ({ method, params: { threadId, turnId, ...params } });
-const record = (entry) => appendFileSync('wire.jsonl', `${JSON.stringify(entry)}\n`);
+const record = (entry) => recorded && appendFileSync('wire.jsonl', `${JSON.stringify(entry)}\n`);
 const send = (...lines) => process.stdout.write(`${lines.map((line) => JSON.stringify(line)).join('\n')}\n`);
 const response = (id, result = {}) => ({ id, result });
 const complete = (status, items, error) => ({
   method: 'turn/completed',
   params: { threadId, turn: turn(status, items, error) },
 });
+const tokens = (totalTokens) => ({ totalTokens, inputTokens: totalTokens, cachedInputTokens: 0, outputTokens: 0 });
+const usage = (used) =>
+  event('thread/tokenUsage/updated', {
+    tokenUsage: { total: tokens(used), last: tokens(used), modelContextWindow: 258_400 },
+  });
 
 record({
   pid: process.pid,
@@ -149,8 +160,29 @@ input.on('line', (line) => {
       }
       if (scenario === 'mcp-config') config.mcp_servers = { personal: { command: '/bin/false' } };
       if (scenario === 'hooks-config') config.features.hooks = true;
+      if (scenario === 'configured-model') config.model = 'gpt-6-sol';
       if (scenario === 'shell-config') config.shell_environment_policy.include_only = [];
       return send(response(id, { config, origins: {} }));
+    }
+    case 'model/list': {
+      const from = Number(params.cursor ?? 0);
+      const next = from + 5 < models.length ? String(from + 5) : null;
+      return send(response(id, { data: models.slice(from, from + 5), nextCursor: next }));
+    }
+    case 'skills/list':
+      return send(response(id, { data: skills.data.map((entry) => ({ ...entry, cwd: params.cwds[0] })) }));
+    case 'thread/compact/start': {
+      // As recorded: an empty reply, then a turn that is only known from its `turn/started` event.
+      const compaction = { type: 'contextCompaction', id: 'compaction-1' };
+      return send(
+        response(id),
+        { method: 'turn/started', params: { threadId, turn: turn('inProgress') } },
+        event('item/started', itemEvent(compaction)),
+        usage(4_790),
+        event('item/completed', itemEvent(compaction, true)),
+        { method: 'warning', params: { threadId, message: 'Heads up: Long threads and multiple compactions...' } },
+        complete('completed'),
+      );
     }
     case 'thread/start':
     case 'thread/resume': {
@@ -242,6 +274,7 @@ input.on('line', (line) => {
         event('item/completed', itemEvent(agent, true)),
         event('item/agentMessage/delta', { itemId: agent.id, delta: 'not another turn', turnId: 'old-turn' }),
         event('item/completed', itemEvent(failedPatch, true)),
+        usage(14_428),
         complete('completed', [agent]),
         event('item/agentMessage/delta', { itemId: agent.id, delta: 'not after completion' }),
       );

@@ -1,6 +1,7 @@
 import {
   ACCESS,
   AUTOMATIONS_PATH,
+  CLAUDE_EFFORTS,
   COMMANDS_PATH,
   CONTEXTS,
   DECISIONS,
@@ -26,7 +27,6 @@ import {
   type Answer,
   type ClientEvent,
   type Me,
-  type Model,
   type NewAutomation,
   type NewMessage,
   type Places,
@@ -54,7 +54,7 @@ import {
   temporaryPassword,
 } from './auth.ts';
 import { CHECK_MS, nextRun, readSchedule, shown, type Stored } from './automations.ts';
-import { CODEX_DEFAULT_MODEL, type CodexTurn } from './codex.ts';
+import { CODEX_DEFAULT_MODEL, COMPACT, type Codex } from './codex.ts';
 import {
   automationCols,
   canSee,
@@ -95,6 +95,7 @@ import { createUsage } from './usage.ts';
 // `secret` signs the login cookies. `https` marks them as for https only.
 // `gh` is the GitHub CLI: the program that is asked which GitHub accounts the machine is logged in to.
 // `prices` is where the model price list for Statistics is fetched from.
+// `codex` is how Codex is run and asked what it offers. Without it, threads can only run Claude.
 export type Deps = {
   db: Db;
   query: QueryFn;
@@ -106,10 +107,8 @@ export type Deps = {
   web?: string;
   gh?: string;
   prices?: string;
-  codexTurn?: CodexTurn;
+  codex?: Codex;
 };
-
-const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 
 const NAME_MAX = 50;
 // A display name as it is kept, or nothing when it cannot be used.
@@ -125,7 +124,7 @@ const refuse = (c: Context, err: unknown) => c.json({ error: err instanceof Erro
 // right now is for the caller to ask (see `unoffered`).
 function readMessage(body: Partial<NewMessage>, store: Images, attached: Files): NewMessage | null {
   const text = typeof body.text === 'string' ? body.text.trim() : '';
-  const { images = [], files = [], model, effort, context, fast, access } = body;
+  const { images = [], files = [], model, effort, context, fast, serviceTier = null, access } = body;
   const known = (list: { id: string }[], id?: string) => list.some((option) => option.id === id);
   const usable =
     Array.isArray(images) &&
@@ -136,10 +135,11 @@ function readMessage(body: Partial<NewMessage>, store: Images, attached: Files):
     known(EFFORTS, effort) &&
     known(CONTEXTS, context) &&
     typeof fast === 'boolean' &&
+    (serviceTier === null || typeof serviceTier === 'string') &&
     known(ACCESS, access) &&
     typeof model === 'string';
   if (!usable) return null;
-  return { text, images, files, model: model!, effort: effort!, context: context!, fast, access: access! };
+  return { text, images, files, model: model!, effort: effort!, context: context!, fast, serviceTier, access: access! };
 }
 
 // Who sees a thread or an automation, or null if the value is not one of the choices.
@@ -157,21 +157,8 @@ export async function createApp({
   web,
   gh = 'gh',
   prices,
-  codexTurn,
+  codex,
 }: Deps) {
-  const codexModels: Model[] = codexTurn
-    ? [
-        {
-          id: CODEX_DEFAULT_MODEL,
-          name: 'Codex default',
-          hint: 'Uses the model configured in Codex',
-          bigContext: false,
-          fast: false,
-          efforts: CODEX_EFFORTS,
-          window: null,
-        },
-      ]
-    : [];
   const auth = createAuth(db, secret, https);
   await seedAdmin(auth, db);
   const hub = createHub();
@@ -179,24 +166,32 @@ export async function createApp({
   const attached = openFiles(join(images, 'files'));
   const proxy = createProxy(db);
   const usage = createUsage(home, prices);
-  const runner = createRunner(db, hub, query, store, attached, proxy, tools, codexTurn);
-  // Why a thread cannot run on this model right now, or nothing when it can. A proxy model is off the list while
-  // the proxy is away, which is worth saying in so many words.
-  const unoffered = async (model: string) =>
-    !(await proxy.offers(model)) && `${model} is not offered right now. Is the model proxy running?`;
-  function codexRefusal(message: NewMessage, thread?: StoredThread) {
-    if (!codexTurn) return 'Codex is not installed on this server’s PATH.';
-    if (message.images.length || message.files.length) return 'Codex threads only accept text.';
+  const runner = createRunner(db, hub, query, store, attached, proxy, tools, codex?.turn);
+  // Why Claude cannot run this message right now, or nothing when it can. Claude Code quietly ignores a level it does
+  // not have. A proxy model is off the list while the proxy is away, which is worth saying in so many words. `kept`
+  // is a model a thing had already, taken as it is.
+  const unoffered = async ({ model, effort }: NewMessage, kept?: string) => {
+    if (!CLAUDE_EFFORTS.includes(effort)) return `Claude does not support the ${effort} effort setting.`;
+    return (
+      model !== kept && !(await proxy.offers(model)) && `${model} is not offered right now. Is the model proxy running?`
+    );
+  };
+  // The message as Codex will run it, or why it cannot. Codex's default model stands in for `codex-default`.
+  async function readCodex(message: NewMessage): Promise<NewMessage | string> {
+    if (!codex) return 'Codex is not installed on this server’s PATH.';
     // The shared message format still needs a context value. Codex chooses its own window.
     if (message.context !== '200k' || message.fast)
       return 'Codex does not support Claude’s context or fast mode settings.';
-    if (
-      thread &&
-      (message.model !== thread.model || message.effort !== thread.effort || message.access !== thread.access)
-    )
-      return 'The model, effort and access of a Codex thread cannot be changed.';
-    if (!thread && message.model !== CODEX_DEFAULT_MODEL) return `${message.model} is not offered by Codex.`;
-    if (!CODEX_EFFORTS.includes(message.effort)) return 'Codex does not support that effort setting.';
+    // Codex summarizes on its own terms, so anything sent along would make it an ordinary prompt instead.
+    const extra = message.text !== COMPACT || message.images.length || message.files.length;
+    if (message.text.split(/\s/)[0] === COMPACT && extra) return `Codex’s ${COMPACT} takes nothing else with it.`;
+    const models = await codex.models().catch(() => []);
+    const model = message.model === CODEX_DEFAULT_MODEL ? models[0] : models.find(({ id }) => id === message.model);
+    if (!model) return `${message.model} is not offered by Codex.`;
+    if (!model.efforts.includes(message.effort)) return `${model.name} does not support that effort setting.`;
+    if (message.serviceTier && !model.speeds?.some(({ id }) => id === message.serviceTier))
+      return `${model.name} does not offer that speed.`;
+    return { ...message, model: model.id };
   }
   // `user` is whoever is logged in on the browser that sent the request, and `login` is the id of that login.
   // `thread` is the thread a request is about (see the routes under `/api/threads/:id`).
@@ -390,7 +385,14 @@ export async function createApp({
   );
 
   // The models a thread can run on, for the model picker.
-  app.get(MODELS_PATH, async (c) => c.json(c.req.query('agent') === 'codex' ? codexModels : await proxy.models()));
+  app.get(MODELS_PATH, async (c) => {
+    if (c.req.query('agent') !== 'codex') return c.json(await proxy.models());
+    if (!codex) return c.json([]);
+    return codex.models().then(
+      (models) => c.json(models),
+      (err) => refuse(c, err),
+    );
+  });
 
   app.get('/api/folders', (c) => {
     const list = listFolders(home, c.req.query('path') ?? home);
@@ -497,6 +499,8 @@ export async function createApp({
       effort: message.effort,
       context: message.context,
       fast: message.fast,
+      // Only Codex has service tiers.
+      serviceTier: agent === 'codex' ? (message.serviceTier ?? null) : null,
       access: message.access,
       status: 'working' as const,
       createdBy: userId,
@@ -526,9 +530,9 @@ export async function createApp({
     starter: Starter,
     agent: Thread['agent'],
   ): Promise<Thread | Refusal> {
-    const why = agent === 'codex' ? codexRefusal(message) : await unoffered(message.model);
-    if (why) return { error: why, status: 400 };
-    const starting = startThread(channel, message, pick, starter, agent);
+    const checked = agent === 'codex' ? await readCodex(message) : (await unoffered(message)) || message;
+    if (typeof checked === 'string') return { error: checked, status: 400 };
+    const starting = startThread(channel, checked, pick, starter, agent);
     if (agent !== 'codex') return starting;
     pendingCodexStarts.add(starting);
     try {
@@ -547,7 +551,7 @@ export async function createApp({
       async send(id, message, userId) {
         const row = db.select({ agent: threads.agent }).from(threads).where(eq(threads.id, id)).get();
         if (row?.agent === 'codex') return 'Send messages to Codex threads from the app.';
-        const why = await unoffered(message.model);
+        const why = await unoffered(message);
         if (!why) runner.send(id, message, userId);
         return why || undefined;
       },
@@ -615,7 +619,7 @@ export async function createApp({
     if (!message?.text || !schedule || !channel || !visibility || typeof body.from !== 'string') return null;
     const listed =
       body.from === kept?.from || (await listPlaces(channel.path)).branches.some((b) => b.name === body.from);
-    if (!listed || (message.model !== kept?.model && (await unoffered(message.model)))) return null;
+    if (!listed || (await unoffered(message, kept?.model))) return null;
     const { images: _, files: __, ...settings } = message;
     return { ...settings, ...schedule, channelId: channel.id, from: body.from, visibility };
   }
@@ -723,10 +727,10 @@ export async function createApp({
     const thread = c.get('thread');
     const { agent = thread.agent } = body;
     if (agent !== thread.agent) return refuse(c, 'The agent of a thread cannot be changed.');
-    const message = readMessage(body, store, attached);
-    if (!message) return c.json({ error: 'Needs a message and a full set of settings.' }, 400);
-    const why = agent === 'codex' ? codexRefusal(message, thread) : await unoffered(message.model);
-    if (why) return refuse(c, why);
+    const read = readMessage(body, store, attached);
+    if (!read) return c.json({ error: 'Needs a message and a full set of settings.' }, 400);
+    const message = agent === 'codex' ? await readCodex(read) : (await unoffered(read)) || read;
+    if (typeof message === 'string') return refuse(c, message);
     const userId = c.get('user').id;
     if (agent === 'codex') {
       if (runner.codexClosing()) return c.json({ error: codexClosing.error }, codexClosing.status);
@@ -952,18 +956,20 @@ export async function createApp({
   // Tries the MCP servers that failed in the thread's Claude process again, and says how each one is now.
   app.post('/api/threads/:id/mcp', async (c) => c.json({ servers: await runner.reconnect(c.get('thread').id) }));
 
-  // What the message box suggests after a `/`: what Claude can run where the thread works, or in the
-  // channel's repository for a thread that has not been started yet.
+  // What the message box suggests after a `/`: what the agent can run where the thread works, or in the
+  // channel's repository for a thread that has not been started yet (`agent` says which one it will be).
   app.get(COMMANDS_PATH, async (c) => {
     const thread = findThread(c.req.query('thread') ?? '', c.get('user').id);
-    if (thread?.agent === 'codex') return c.json([]);
+    const agent = thread?.agent ?? c.req.query('agent');
     const channel = db
       .select()
       .from(channels)
       .where(eq(channels.id, thread?.channelId ?? c.req.query('channel') ?? ''))
       .get();
     if (!channel) return c.json({ error: 'Needs a thread or a channel.' }, 404);
-    return c.json(await runner.commands(thread?.path ?? channel.path));
+    const folder = thread?.path ?? channel.path;
+    if (agent !== 'codex') return c.json(await runner.commands(folder));
+    return c.json(await (codex?.commands(folder) ?? []));
   });
 
   // The browser sends one image as the whole request, and puts the id it gets back in the message.
