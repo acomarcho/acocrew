@@ -8,6 +8,9 @@ export type Status = 'working' | 'waiting' | 'needs' | 'failed' | 'done';
 // full: Claude acts without asking. ask: Claude asks before anything that is not just reading.
 export type Access = 'full' | 'ask';
 
+// The coding engine belongs to the thread, not to the selected model.
+export type Agent = 'claude' | 'codex';
+
 // private: only whoever made it sees it, and for a thread also the people it is shared with.
 // public: everyone with an account does.
 export type Visibility = 'private' | 'public';
@@ -28,6 +31,7 @@ export type Channel = { id: string; name: string; path: string };
 export type Thread = {
   id: string;
   channelId: string;
+  agent: Agent;
   title: string;
   model: string;
   effort: string;
@@ -100,13 +104,15 @@ export type Todo = { id: string; subject: string; status: string };
 // `files` on a message are ids of other uploaded files (see `fileName`).
 // `userId` on a message says which person wrote it. Claude's own messages have none.
 export type Item = { id: string; at: number; parent?: string } & (
-  | { kind: 'message'; by: 'user' | 'claude'; userId?: string; text: string; images?: string[]; files?: string[] }
+  | { kind: 'message'; by: 'user' | Agent; userId?: string; text: string; images?: string[]; files?: string[] }
   | {
       kind: 'tool';
       name: string;
       detail: string;
-      input: string;
-      output: string;
+      // Left out of a finished card when a thread is opened: they are most of a thread, and only show on a card
+      // someone opens. The card asks for them then.
+      input?: string;
+      output?: string;
       done: boolean;
       failed: boolean;
       endAt?: number;
@@ -224,6 +230,18 @@ export type ProxySettings = {
 // What an admin saves. An empty `key` keeps the one there is.
 export type NewProxySettings = { url: string; background: string; key: string };
 
+// What the machine's Claude Code and Codex would have cost at API prices, read from their logs on the machine.
+// `daily` has one row per day of the server's clock ('YYYY-MM-DD'), oldest first, also for days with nothing.
+// A model's `cost` is null when the price list does not know it.
+export type UsageProvider = 'claude' | 'codex';
+export type UsageTokens = { input: number; cacheRead: number; cacheWrite: number; output: number };
+export type UsageStats = {
+  days: number;
+  total: number;
+  daily: ({ day: string } & Record<UsageProvider, number>)[];
+  models: { provider: UsageProvider; model: string; cost: number | null; tokens: UsageTokens }[];
+};
+
 // When an automation runs: at `time` ('HH:MM', 24 hours) on `days` of the week (0 is Monday, 6 is Sunday).
 // The time is the server machine's own clock. The first WebSocket message says which clock that is (`utcOffset`).
 export type Schedule = { time: string; days: number[] };
@@ -266,8 +284,11 @@ export type ServerEvent =
   | { type: 'thread'; thread: Thread }
   // The person may no longer see this thread.
   | { type: 'thread-gone'; id: string }
-  // Everything in a thread so far. `chatSeen` is the id of the last chat message this person had on screen.
-  | { type: 'items'; threadId: string; items: Item[]; chats: Chat[]; chatSeen: number }
+  // A thread as it is opened: its last rows, and what is still going on in it however long ago it started (the
+  // to-do list, unfinished tools). `from` is the time those rows start at, null when they are the whole thread.
+  // The rows before come a page at a time (see `Page`). `chatSeen` is the id of the last chat message this person
+  // had on screen.
+  | { type: 'items'; threadId: string; items: Item[]; from: number | null; chats: Chat[]; chatSeen: number }
   // Someone wrote in a thread's chat. Sent to everyone who sees the thread, wherever they are in the app.
   | { type: 'chat'; threadId: string; chat: Chat }
   // How much chat is new to the person now, for the threads where that changed.
@@ -276,8 +297,13 @@ export type ServerEvent =
   // Words to add to the end of a bubble that Claude is still writing.
   | { type: 'delta'; threadId: string; itemId: string; text: string };
 
-// What the web app sends over the WebSocket: which thread it is looking at.
-export type ClientEvent = { type: 'open'; threadId: string };
+// The rows of a thread before some time: as many as a thread opens with, and the steps inside them. `from` is like
+// the one in the `items` event.
+export type Page = { items: Item[]; from: number | null };
+
+// What the web app sends over the WebSocket: which thread it is looking at. `from` is set when it opens the thread
+// again (after a reconnect): it wants the rows from that time on, as many as it had.
+export type ClientEvent = { type: 'open'; threadId: string; from?: number };
 
 export type Folder = { name: string; path: string; isRepo: boolean };
 export type FolderList = { path: string; parent: string | null; folders: Folder[] };
@@ -310,7 +336,7 @@ export type NewMessage = {
 };
 // `from`: the thread gets its own new worktree, on a new branch that starts from this branch.
 // `path`: the thread works in a folder that exists already: the repository folder or one of its worktrees.
-export type NewThread = NewMessage & { channelId: string; visibility: Visibility } & (
+export type NewThread = NewMessage & { channelId: string; visibility: Visibility; agent?: Agent } & (
     | { from: string }
     | { path: string }
   );
@@ -351,6 +377,7 @@ export const AUTOMATIONS_PATH = '/api/automations';
 export const GITHUB_PATH = '/api/github';
 export const PROXY_PATH = '/api/proxy';
 export const MODELS_PATH = '/api/models';
+export const USAGE_PATH = '/api/usage';
 // These two are answered by Better Auth itself.
 export const LOGIN_PATH = '/api/auth/sign-in/username';
 export const LOGOUT_PATH = '/api/auth/sign-out';

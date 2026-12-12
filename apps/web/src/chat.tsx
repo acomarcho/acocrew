@@ -6,17 +6,19 @@ import { useEffect, useRef, useState } from 'react';
 import { SuggestMenu, useSuggestions } from './commands';
 import { editDraft, useDraft } from './drafts';
 import { sendChat, useApp, useMe } from './store';
-import { Avatar, BOX, SEND_KEYS, sends } from './ui';
+import { agentName, Avatar, BOX, SEND_KEYS, sends } from './ui';
 
 // One row of a thread's timeline: something Claude or a person did there, or a chat message.
 export type Entry = Item | ({ kind: 'chat' } & Chat);
 export type Show = 'all' | 'claude' | 'people';
 
 // Everything in a thread in the order it happened: what was said to and done by Claude, with what people wrote
-// to each other in between. `show` leaves one of the two out.
-export function timeline(items: Item[], chats: Chat[], show: Show): Entry[] {
+// to each other in between. `show` leaves one of the two out. Only from the time `from` on, when the thread is
+// loaded from there: anything from before would sit above rows still to come.
+export function timeline(items: Item[], chats: Chat[], show: Show, from: number | null = null): Entry[] {
   const said = chats.map((chat) => ({ kind: 'chat' as const, ...chat }));
-  return [...(show === 'people' ? [] : items), ...(show === 'claude' ? [] : said)].sort((a, b) => a.at - b.at);
+  const all = [...(show === 'people' ? [] : items), ...(show === 'claude' ? [] : said)];
+  return all.filter((row) => row.at >= (from ?? -Infinity)).sort((a, b) => a.at - b.at);
 }
 
 // Which day something happened on this device's clock.
@@ -176,7 +178,7 @@ export function ChatBox({ thread }: { thread: Thread }) {
           <AtSign size={15} />
         </button>
         <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-          People only. Claude does not see this.
+          People only. {agentName(thread.agent)} does not see this.
         </span>
         <button
           type="button"

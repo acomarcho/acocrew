@@ -31,21 +31,38 @@ import {
   createContext,
   useContext,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import { defaultRehypePlugins, Streamdown, type StreamdownProps } from 'streamdown';
 import { byDay, ChatBox, ChatWords, dayLabel, dayOf, follows, timeline, type Entry, type Show } from './chat';
 import { ApprovalPanel, isAsking, QuestionPanel, useQuestions } from './pending';
 import { useCommands } from './commands';
 import { draftOf, editDraft, useDraft } from './drafts';
-import { answer, closeThread, markChatSeen, markSeen, openThread, sendMessage, stopThread, useApp } from './store';
-import { ShareButton } from './sharing';
 import {
+  answer,
+  closeThread,
+  loadOlder,
+  loadTool,
+  markChatSeen,
+  markSeen,
+  openThread,
+  sendMessage,
+  stopThread,
+  useApp,
+} from './store';
+import { ShareButton } from './sharing';
+import { imageUrl } from './images';
+import { pluginsFor, ShownFile, shownPrefix } from './shown';
+import {
+  agentName,
   Avatar,
+  codexMessage,
   Composer,
   Elapsed,
   FileChip,
@@ -63,13 +80,15 @@ type Tool = Extract<Item, { kind: 'tool' }>;
 // Both are made once, so a bubble that did not change is not drawn again while another one streams.
 const plugins = { code };
 // Claude reads files we do not control, and those could trick it into writing an image link that leaks data
-// the moment the browser loads it. So images from other sites are not loaded. Everything else is the default.
+// the moment the browser loads it. So images from other sites are not loaded, only files from the thread's folder
+// (see shown.tsx). Everything else is the default.
 type RehypePlugins = NonNullable<StreamdownProps['rehypePlugins']>;
 const [harden, hardenOptions] = defaultRehypePlugins.harden as [RehypePlugins[number], object];
 const rehypePlugins = Object.values({
   ...defaultRehypePlugins,
-  harden: [harden, { ...hardenOptions, allowedImagePrefixes: [] }],
+  harden: [harden, { ...hardenOptions, defaultOrigin: location.origin, allowedImagePrefixes: [shownPrefix()] }],
 }) as RehypePlugins;
+const components = { img: ShownFile };
 
 const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
@@ -80,8 +99,8 @@ const byUser = (entry?: Entry) => !entry || entry.kind === 'chat' || (entry.kind
 const ThreadCtx = createContext<(id: string) => Item[]>(null!);
 
 // One row of the chat. `lead` rows show who is talking; the rows under them belong to the same speaker.
-// The speaker is Claude (`agent`), or the person whose user id is `by`. `note` is a few words after the time.
-type Speaker = { agent?: boolean; by?: string; note?: string };
+// `by` is the person's user id. `note` is a few words after the time.
+type Speaker = { agent?: Thread['agent']; by?: string; note?: string };
 function Row({ agent, by, note, lead, at, children }: Speaker & { lead: boolean; at?: number; children: ReactNode }) {
   const people = useApp((state) => state.people);
   const person: Person | undefined = people.find((known) => known.id === by);
@@ -95,7 +114,7 @@ function Row({ agent, by, note, lead, at, children }: Speaker & { lead: boolean;
       <div className="min-w-0 flex-1">
         {lead && (
           <div className="mb-1 flex items-baseline gap-2">
-            <span className="font-semibold">{agent ? 'Claude' : (person?.name ?? 'Someone')}</span>
+            <span className="font-semibold">{agent ? agentName(agent) : (person?.name ?? 'Someone')}</span>
             {agent && <span className="rounded bg-primary/15 px-1.5 text-[11px] font-medium text-primary">Agent</span>}
             {at && <span className="text-xs text-muted-foreground">{clock(at)}</span>}
             {note && <span className="truncate text-[11px] text-sky-700">{note}</span>}
@@ -154,8 +173,13 @@ function Block({ label, text }: { label: string; text: string }) {
 // One thing Claude did. Click it to see what went in, what came out, and (for a subagent) every step it took.
 function ToolCard({ tool }: { tool: Tool }) {
   const under = useContext(ThreadCtx);
+  const threadId = useApp((state) => state.openId)!;
   const asking = tool.ask === 'pending' && !tool.done;
   const [open, setOpen] = useState(false);
+  const loaded = tool.input !== undefined;
+  useEffect(() => {
+    if (open && !loaded) loadTool(threadId, tool.id).catch(() => {});
+  }, [open, loaded, threadId, tool.id]);
   const steps = under(tool.id);
   const stepTools = steps.filter((step) => step.kind === 'tool');
   const lastStep = stepTools.at(-1);
@@ -189,7 +213,7 @@ function ToolCard({ tool }: { tool: Tool }) {
       </button>
       {open && (
         <div className="space-y-2.5 border-t border-border p-2.5">
-          <Block label="What went in" text={tool.input} />
+          <Block label="What went in" text={tool.input ?? 'Loading…'} />
           {steps.length > 0 && (
             <div className="rounded-md border border-border bg-background py-1">
               {steps.map((step) => (
@@ -197,16 +221,27 @@ function ToolCard({ tool }: { tool: Tool }) {
               ))}
             </div>
           )}
-          <Block label="What came out" text={tool.output} />
+          <Block label="What came out" text={tool.output ?? ''} />
         </div>
       )}
     </div>
   );
 }
 
-// Everything Claude does in a row (tools, answers, errors) sits under one "Claude" heading.
+// The agent’s tools, answers and errors sit under the same heading.
 // `nested` rows are a subagent's steps inside its card, which has no room for avatars.
-function ItemView({ item, lead, nested }: { item: Item; lead: boolean; nested?: boolean }) {
+function ItemView({
+  item,
+  lead,
+  agent,
+  nested,
+}: {
+  item: Item;
+  lead: boolean;
+  agent?: Thread['agent'];
+  nested?: boolean;
+}) {
+  const threadId = useApp((state) => state.openId)!;
   if (item.kind === 'todos') return null;
   if (item.kind === 'message' && item.by === 'user') {
     return (
@@ -215,7 +250,7 @@ function ItemView({ item, lead, nested }: { item: Item; lead: boolean; nested?: 
           {/* A set height, so the chat does not jump when an image finishes loading. */}
           {item.images?.map((id) => (
             <span key={id} className="mr-2 mb-1 inline-block">
-              <Picture id={id} className="h-40 bg-card object-contain" />
+              <Picture src={imageUrl(id)} className="h-40 bg-card object-contain" />
             </span>
           ))}
           {item.files?.map((id) => (
@@ -248,7 +283,12 @@ function ItemView({ item, lead, nested }: { item: Item; lead: boolean; nested?: 
       )}
       {item.kind === 'message' && (
         <Copyable text={item.text} at={item.at}>
-          <Streamdown className="space-y-2 break-words" plugins={plugins} rehypePlugins={rehypePlugins}>
+          <Streamdown
+            className="space-y-2 break-words"
+            plugins={plugins}
+            rehypePlugins={pluginsFor(threadId, rehypePlugins)}
+            components={components}
+          >
             {item.text}
           </Streamdown>
         </Copyable>
@@ -257,7 +297,7 @@ function ItemView({ item, lead, nested }: { item: Item; lead: boolean; nested?: 
   );
   if (nested) return <div className="px-2.5 py-1">{body}</div>;
   return (
-    <Row agent lead={lead} at={item.at}>
+    <Row agent={item.kind === 'message' && item.by !== 'user' ? item.by : agent} lead={lead} at={item.at}>
       {body}
     </Row>
   );
@@ -301,9 +341,9 @@ function DaySection({ at, children }: { at: number; children: ReactNode }) {
   );
 }
 
-function Working({ lead, since }: { lead: boolean; since: number | null }) {
+function Working({ agent, lead, since }: { agent: Thread['agent']; lead: boolean; since: number | null }) {
   return (
-    <Row agent lead={lead}>
+    <Row agent={agent} lead={lead}>
       <div className="flex items-center gap-2 text-sm text-muted-foreground">
         <span>Working {since && <Elapsed from={since} label="for" />}</span>
         <span className="flex gap-1">
@@ -327,7 +367,7 @@ function ContextBar({ thread }: { thread: Thread }) {
   if (used === null) return null;
   const max = contextWindow(thread, models);
   return (
-    <Row agent lead={false}>
+    <Row lead={false}>
       <div className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums" title="Context window used">
         <div
           role="progressbar"
@@ -345,13 +385,13 @@ function ContextBar({ thread }: { thread: Thread }) {
 }
 
 // Claude's own to-do list, shown until everything on it is done.
-function Todos({ todos }: { todos: Todo[] }) {
+function Todos({ agent, todos }: { agent: Thread['agent']; todos: Todo[] }) {
   const left = todos.filter((todo) => todo.status !== 'completed');
   if (left.length === 0) return null;
   return (
     <div className="mb-2 rounded-lg border border-border bg-card px-3 py-2 text-sm">
       <div className="mb-1 text-xs font-medium text-muted-foreground">
-        Claude's to-do list · {todos.length - left.length} of {todos.length} done
+        {agentName(agent)}'s to-do list · {todos.length - left.length} of {todos.length} done
       </div>
       {todos.map((todo) => (
         <div key={todo.id} className="flex items-center gap-2 py-0.5">
@@ -367,6 +407,144 @@ function Todos({ todos }: { todos: Todo[] }) {
   );
 }
 
+// How many rows a thread shows at first, and how many more each time the reader scrolls near the top. A long
+// thread has thousands, and drawing them all made every update slow. The server sends rows by the same count.
+const PAGE = 100;
+
+// The rows of the timeline that show: those from `from` (a time) on. Gives back where they start in `rows`.
+const shownFrom = (rows: Entry[], from: number) => {
+  const start = rows.findIndex((row) => row.at >= from);
+  return start < 0 ? rows.length : start;
+};
+
+// The thread's rows, from the last PAGE on. Near the top, PAGE earlier ones are added, and the view is kept
+// where it was. Once all the rows the browser has are shown, the next page is asked of the server, and shown
+// when it is in. Made once the thread's content is in, so it starts at its last PAGE rows.
+// `loadedFrom` is the time the rows the browser has start at, null when they are all in.
+function Rows({
+  agent,
+  rows,
+  loadedFrom,
+  scroller,
+  stick,
+}: {
+  agent: Thread['agent'];
+  rows: Entry[];
+  loadedFrom: number | null;
+  scroller: RefObject<HTMLDivElement | null>;
+  stick: RefObject<boolean>;
+}) {
+  const chatNew = useApp((state) => state.chatNew);
+  // A time, not a count, so new rows at the bottom do not push rows out at the top.
+  const [from, setFrom] = useState(() => rows.at(-PAGE)?.at ?? 0);
+  // While the reader is at the bottom, it is the last PAGE rows again whenever rows come or go (new ones
+  // streaming in, a switch of what shows), so the thread does not grow back to thousands of rows.
+  const [count, setCount] = useState(rows.length);
+  const last = rows.at(-PAGE)?.at ?? 0;
+  if (rows.length !== count) {
+    setCount(rows.length);
+    if (stick.current && last > from) setFrom(last);
+  }
+  const start = shownFrom(rows, from);
+  const top = useRef<HTMLDivElement>(null);
+  // The scroller and how far its view was from the bottom before earlier rows came in, to put it back there.
+  const kept = useRef<{ el: HTMLDivElement; gap: number } | null>(null);
+  const earlier = useEffectEvent((el: HTMLDivElement) => {
+    if (start === 0) return void loadOlder().catch(() => {});
+    kept.current = { el, gap: el.scrollHeight - el.scrollTop };
+    setFrom(rows[Math.max(0, start - PAGE)].at);
+  });
+  useEffect(() => {
+    const el = scroller.current;
+    if (!top.current || !el) return;
+    // Watched again after each load, so a short page keeps loading until it fills the screen.
+    const watch = new IntersectionObserver(([seen]) => seen.isIntersecting && earlier(el), {
+      root: el,
+      rootMargin: '800px 0px 0px 0px',
+    });
+    watch.observe(top.current);
+    return () => watch.disconnect();
+  }, [start, loadedFrom, scroller]);
+  useLayoutEffect(() => {
+    if (!kept.current) return;
+    const { el, gap } = kept.current;
+    el.scrollTop = el.scrollHeight - gap;
+    kept.current = null;
+  }, [from]);
+  return (
+    <>
+      {(start > 0 || loadedFrom !== null) && <div ref={top} className="h-px" />}
+      {byDay(rows.slice(start)).map((day) => (
+        // Keyed by the day, so switching what shows does not redraw a day (and close its open cards).
+        <DaySection key={dayOf(day[0].at)} at={day[0].at}>
+          {day.map((row, i) =>
+            row.kind === 'chat' ? (
+              <ChatRow key={`chat-${row.id}`} chat={row} fresh={row.id === chatNew} />
+            ) : (
+              <ItemView key={row.id} item={row} agent={agent} lead={byUser(day[i - 1])} />
+            ),
+          )}
+        </DaySection>
+      ))}
+    </>
+  );
+}
+
+// Typing redraws only the reply box, not the whole thread.
+function Reply({
+  thread,
+  questions,
+  active,
+  onSend,
+}: {
+  thread: Thread;
+  questions: ReturnType<typeof useQuestions>;
+  active: boolean;
+  onSend: () => void;
+}) {
+  const codex = thread.agent === 'codex';
+  const commands = useCommands(codex ? undefined : `thread=${thread.id}`);
+  // What this person typed and has not sent yet. Of the settings it holds only what they changed. The rest
+  // follows the thread, so a teammate's change shows up here and is not undone by the next reply.
+  const draft = useDraft(thread.id);
+  const { model, effort, context, fast, access } = thread;
+  const settings: Settings = { model, effort, context, fast, access, ...(codex ? {} : draft.settings) };
+  return (
+    <Composer
+      placeholder={
+        questions
+          ? 'Type your own answer, or leave this blank to use the selected option'
+          : codex
+            ? 'Reply to Codex'
+            : 'Reply in thread'
+      }
+      agent={thread.agent}
+      value={draft}
+      onChange={(change) => editDraft(thread.id, change(draftOf(thread.id)))}
+      settings={settings}
+      onSettings={
+        codex
+          ? undefined
+          : (next) => {
+              const changed = Object.entries(next).filter(([key, value]) => thread[key as keyof Settings] !== value);
+              editDraft(thread.id, { settings: Object.fromEntries(changed) });
+            }
+      }
+      commands={commands}
+      canSendEmpty={questions?.canSend}
+      textOnly={Boolean(questions)}
+      onSend={async (message) => {
+        onSend();
+        // While Claude has a question open, the message box answers it.
+        if (questions) return questions.send(message.text);
+        await sendMessage(thread.id, codex ? codexMessage(message.text, thread) : { ...message, ...settings });
+        editDraft(thread.id, { settings: {} });
+      }}
+      onStop={active ? () => void stopThread(thread.id).catch(() => {}) : undefined}
+    />
+  );
+}
+
 // Whether the person can see this browser tab right now.
 const watchTab = (changed: () => void) => {
   document.addEventListener('visibilitychange', changed);
@@ -376,20 +554,16 @@ const tabVisible = () => !document.hidden;
 
 // The full chat for one thread.
 export function ThreadView({ thread, channel }: { thread: Thread; channel: Channel }) {
+  const { agent } = thread;
+  const name = agentName(agent);
   const items = useApp((state) => state.items);
+  const itemsFrom = useApp((state) => state.itemsFrom);
   const chats = useApp((state) => state.chats);
-  const chatNew = useApp((state) => state.chatNew);
   const unread = useApp((state) => state.unread[thread.id]);
   const seenAt = useApp((state) => state.seen[thread.id] ?? 0);
   // Which part of the thread shows, and who the message box writes to.
   const [show, setShow] = useState<Show>('all');
   const [to, setTo] = useState<'claude' | 'people'>('claude');
-  const commands = useCommands(`thread=${thread.id}`);
-  // What this person typed and has not sent yet. Of the settings it holds only what they changed. The rest
-  // follows the thread, so a teammate's change shows up here and is not undone by the next reply.
-  const draft = useDraft(thread.id);
-  const { model, effort, context, fast, access } = thread;
-  const settings: Settings = { model, effort, context, fast, access, ...draft.settings };
   // Follow new content only while the reader is at the bottom, so reading further up is not interrupted (see
   // `follows`). `lastTop` also records where our own jumps land, so a jump's scroll event (which can arrive
   // after the reader already turned the wheel up) does not count as the reader moving down.
@@ -399,7 +573,9 @@ export function ThreadView({ thread, channel }: { thread: Thread; channel: Chann
   const all = items ?? [];
   // What a subagent did is shown inside its card, not in the main flow.
   const top = all.filter((item) => !item.parent);
-  const rows = timeline(top, chats, show);
+  // All of the chat is in, so with only the chat showing there is nothing to load.
+  const loadedFrom = show === 'people' ? null : itemsFrom;
+  const rows = timeline(top, chats, show, loadedFrom);
   const todos = all.find((item) => item.kind === 'todos');
   // The first thing Claude is waiting on the user for, wherever it is (a subagent's step counts too).
   const asking = all.find(isAsking);
@@ -463,7 +639,7 @@ export function ThreadView({ thread, channel }: { thread: Thread; channel: Chann
             onChange={setShow}
             options={[
               { id: 'all', name: 'Everything' },
-              { id: 'claude', name: 'Claude' },
+              { id: 'claude', name },
               // The chat is not read while it is filtered away, so what is new in it is counted here.
               { id: 'people', name: 'People', after: <UnreadBadge unread={unread} /> },
             ]}
@@ -483,72 +659,39 @@ export function ThreadView({ thread, channel }: { thread: Thread; channel: Chann
           }}
           className="min-h-0 flex-1 overflow-y-auto py-3"
         >
-          {byDay(rows).map((day) => (
-            // Keyed by the day, so switching what shows does not redraw a day (and close its open cards).
-            <DaySection key={dayOf(day[0].at)} at={day[0].at}>
-              {day.map((row, i) =>
-                row.kind === 'chat' ? (
-                  <ChatRow key={`chat-${row.id}`} chat={row} fresh={row.id === chatNew} />
-                ) : (
-                  <ItemView key={row.id} item={row} lead={byUser(day[i - 1])} />
-                ),
-              )}
-            </DaySection>
-          ))}
+          {items && <Rows agent={agent} rows={rows} loadedFrom={loadedFrom} scroller={scroller} stick={stick} />}
           {thread.status === 'working' && show !== 'people' && (
-            <Working lead={byUser(rows.at(-1))} since={thread.since} />
+            <Working agent={agent} lead={byUser(rows.at(-1))} since={thread.since} />
           )}
           {/* The bar is about Claude, so it goes away with the rest of Claude's side. */}
-          {show !== 'people' && <ContextBar thread={thread} />}
+          {show !== 'people' && agent !== 'codex' && <ContextBar thread={thread} />}
         </div>
         <div className="p-3 pt-0">
-          {todos?.kind === 'todos' && <Todos todos={todos.todos} />}
+          {todos?.kind === 'todos' && <Todos agent={agent} todos={todos.todos} />}
           {thread.tasks.length > 0 && (
             <p className="mb-2 flex items-start gap-1.5 px-1 text-xs text-muted-foreground">
               <Clock size={13} className="mt-0.5 shrink-0" />
               <span>
-                {thread.status === 'waiting' ? 'Claude is waiting on background work' : 'Running in the background'}:{' '}
+                {thread.status === 'waiting' ? `${name} is waiting` : 'Running in the background'}:{' '}
                 {thread.tasks.join('; ')}
               </span>
             </p>
           )}
           {questions && <QuestionPanel flow={questions} />}
-          {asking && !questions && <ApprovalPanel key={asking.id} tool={asking} reply={reply} />}
+          {asking && !questions && <ApprovalPanel key={asking.id} tool={asking} reply={reply} agent={agent} />}
           <div className="mb-2">
             <Segments
               value={to}
               onChange={setTo}
               options={[
-                { id: 'claude', name: 'To Claude', after: <Sparkles size={12} /> },
+                { id: 'claude', name: `To ${name}`, after: <Sparkles size={12} /> },
                 { id: 'people', name: 'To people', after: <Users size={12} /> },
               ]}
             />
           </div>
           {to === 'people' && <ChatBox thread={thread} />}
           {to === 'claude' && (
-            <Composer
-              placeholder={
-                questions ? 'Type your own answer, or leave this blank to use the selected option' : 'Reply in thread'
-              }
-              value={draft}
-              onChange={(change) => editDraft(thread.id, change(draftOf(thread.id)))}
-              settings={settings}
-              onSettings={(next) => {
-                const changed = Object.entries(next).filter(([key, value]) => thread[key as keyof Settings] !== value);
-                editDraft(thread.id, { settings: Object.fromEntries(changed) });
-              }}
-              commands={commands}
-              canSendEmpty={questions?.canSend}
-              textOnly={Boolean(questions)}
-              onSend={async (message) => {
-                stick.current = true;
-                // While Claude has a question open, the message box answers it.
-                if (questions) return questions.send(message.text);
-                await sendMessage(thread.id, { ...message, ...settings });
-                editDraft(thread.id, { settings: {} });
-              }}
-              onStop={active ? () => void stopThread(thread.id).catch(() => {}) : undefined}
-            />
+            <Reply thread={thread} questions={questions} active={active} onSend={() => (stick.current = true)} />
           )}
         </div>
       </div>

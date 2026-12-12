@@ -9,6 +9,7 @@ import {
   type Access,
   type Channel,
   type Command,
+  type Model,
   type NewMessage,
   type Person,
   type Places,
@@ -18,12 +19,22 @@ import {
   type Visibility,
 } from '@acocrew/shared';
 import { Link, useNavigate } from '@tanstack/react-router';
-import { useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useEffectEvent,
+  useId,
+  useRef,
+  useState,
+  type MouseEvent,
+  type PointerEvent,
+  type ReactNode,
+} from 'react';
 import {
   ArrowUp,
   Brain,
   Check,
   ChevronDown,
+  ChartColumn,
   ChevronRight,
   Clock,
   FileText,
@@ -49,7 +60,12 @@ import {
   Trash2,
   X,
   Zap,
+  ZoomIn,
+  ZoomOut,
+  Maximize,
 } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { TransformComponent, TransformWrapper } from 'react-zoom-pan-pinch';
 import { CommandMenu, suggest, useCommands, useSuggestions } from './commands';
 import {
   attachedTo,
@@ -93,12 +109,15 @@ const COLORS = [
 ];
 const colorOf = (id: string) => COLORS[[...id].reduce((sum, letter) => sum + letter.charCodeAt(0), 0) % COLORS.length];
 
-// Claude's picture, or a person's: the first letter of their name on their color.
-export function Avatar({ agent, person, small }: { agent?: boolean; person?: Person; small?: boolean }) {
-  const color = agent ? 'bg-[#d97757]' : person ? colorOf(person.id) : 'bg-muted-foreground';
+export const agentName = (agent: Thread['agent']) => (agent === 'codex' ? 'Codex' : 'Claude');
+
+// The agent's picture, or a person's: the first letter of their name on their color.
+export function Avatar({ agent, person, small }: { agent?: Thread['agent']; person?: Person; small?: boolean }) {
+  const color =
+    agent === 'codex' ? 'bg-indigo-500' : agent ? 'bg-[#d97757]' : person ? colorOf(person.id) : 'bg-muted-foreground';
   return (
     <div
-      title={agent ? 'Claude' : person?.name}
+      title={agent ? agentName(agent) : person?.name}
       className={`grid shrink-0 place-items-center font-semibold text-white uppercase ${color} ${
         small ? 'size-6 rounded-md text-xs' : 'size-9 rounded-lg'
       }`}
@@ -127,7 +146,8 @@ export function AvatarStack({ ids }: { ids: string[] }) {
   );
 }
 
-// Who is logged in, at the bottom of the sidebar. Opens a small menu with Settings and Log out.
+// Who is logged in, at the bottom of the sidebar. Opens a small menu with Settings, Statistics (for admins) and
+// Log out.
 export function UserMenu() {
   const me = useMe();
   const [open, setOpen] = useState(false);
@@ -153,6 +173,12 @@ export function UserMenu() {
               <Cog size={15} className="text-muted-foreground" />
               Settings
             </Link>
+            {me.admin && (
+              <Link to="/statistics" onClick={() => setNavOpen(false)} className={row}>
+                <ChartColumn size={15} className="text-muted-foreground" />
+                Statistics
+              </Link>
+            )}
             <button type="button" onClick={() => void logOut()} className={row}>
               <LogOut size={15} className="text-muted-foreground" />
               Log out
@@ -244,35 +270,70 @@ export function Drawer({ children, className = '' }: { children: ReactNode; clas
   );
 }
 
-// An attached image, shown small. A click opens it big over the page. Escape closes that (the browser does
-// this for a dialog), and so does a click on the close button or anywhere beside the image.
-export function Picture({ id, className }: { id: string; className: string }) {
+// An image, shown small. A click opens it big over the page, where it zooms (wheel, pinch, double click or the
+// buttons) and drags. Escape closes it (the browser does this for a dialog), and so do the close button and a click
+// beside the image that did not end a drag. The popup sits in <body>, since the image can sit inside a paragraph.
+export function Picture({ src, alt = '', className }: { src: string; alt?: string; className: string }) {
   const popup = useRef<HTMLDialogElement>(null);
+  const [open, setOpen] = useState(false);
+  const dragged = useRef(false);
+  useEffect(() => {
+    if (open) popup.current?.showModal();
+  }, [open]);
+  const beside = (e: MouseEvent) => {
+    if (!dragged.current && !(e.target as Element).closest('img, button')) popup.current?.close();
+  };
+  const round = 'grid size-9 place-items-center rounded-full bg-black/60 text-white hover:bg-black';
   return (
     <>
-      <button type="button" onClick={() => popup.current?.showModal()} aria-label="View image" className="block">
-        <img src={imageUrl(id)} alt="" className={`cursor-zoom-in rounded-md border border-border ${className}`} />
+      <button type="button" onClick={() => setOpen(true)} aria-label="View image" className="block max-w-full">
+        <img src={src} alt={alt} className={`cursor-zoom-in rounded-md border border-border ${className}`} />
       </button>
-      {/* Covers the whole screen, so a click that misses the image lands on it. */}
-      <dialog
-        ref={popup}
-        onClick={() => popup.current?.close()}
-        className="size-full max-h-none max-w-none items-center justify-center bg-black/80 p-4 open:flex"
-      >
-        <img
-          src={imageUrl(id)}
-          alt="Attached image"
-          onClick={(e) => e.stopPropagation()}
-          className="max-h-full max-w-full rounded-md object-contain"
-        />
-        <button
-          type="button"
-          aria-label="Close"
-          className="absolute top-3 right-3 grid size-9 place-items-center rounded-full bg-black/60 text-white hover:bg-black"
-        >
-          <X size={18} />
-        </button>
-      </dialog>
+      {open &&
+        createPortal(
+          <dialog
+            ref={popup}
+            onClose={() => setOpen(false)}
+            onClick={beside}
+            className="size-full max-h-none max-w-none bg-black/80 p-0 open:block"
+          >
+            <TransformWrapper
+              maxScale={20}
+              // The default grows 1.5x per mouse wheel notch. This is 0.4x, and still smooth on a trackpad.
+              wheel={{ step: 0.004 }}
+              doubleClick={{ mode: 'toggle' }}
+              onPanningStart={() => (dragged.current = false)}
+              onPanning={() => (dragged.current = true)}
+              onPinch={() => (dragged.current = true)}
+            >
+              {({ zoomIn, zoomOut, resetTransform }) => (
+                <>
+                  <TransformComponent
+                    wrapperStyle={{ width: '100%', height: '100%' }}
+                    contentStyle={{ width: '100%', height: '100%', alignItems: 'center', justifyContent: 'center' }}
+                  >
+                    <img src={src} alt={alt || 'Image'} className="max-h-full max-w-full object-contain p-4" />
+                  </TransformComponent>
+                  <div className="absolute top-3 right-3 flex gap-2">
+                    <button type="button" aria-label="Zoom in" onClick={() => zoomIn()} className={round}>
+                      <ZoomIn size={18} />
+                    </button>
+                    <button type="button" aria-label="Zoom out" onClick={() => zoomOut()} className={round}>
+                      <ZoomOut size={18} />
+                    </button>
+                    <button type="button" aria-label="Fit" onClick={() => resetTransform()} className={round}>
+                      <Maximize size={18} />
+                    </button>
+                    <button type="button" aria-label="Close" onClick={() => popup.current?.close()} className={round}>
+                      <X size={18} />
+                    </button>
+                  </div>
+                </>
+              )}
+            </TransformWrapper>
+          </dialog>,
+          document.body,
+        )}
     </>
   );
 }
@@ -499,6 +560,25 @@ export function nearestEffort(efforts: string[], effort: string) {
   return efforts.toSorted((a, b) => away(a) - away(b) || at(b) - at(a))[0] ?? effort;
 }
 
+const AGENTS = [
+  { id: 'claude', name: agentName('claude'), hint: 'Claude Code' },
+  { id: 'codex', name: agentName('codex'), hint: 'Codex App Server' },
+] satisfies (Option & { id: Thread['agent'] })[];
+const CODEX_ACCESS = ACCESS.map((option) =>
+  option.id === 'full' ? { ...option, hint: 'Codex acts without asking' } : option,
+);
+
+export function newThreadSettings(draft: Draft, codexModel?: Model): Settings {
+  if (draft.agent !== 'codex') return { ...NEW_THREAD, ...draft.settings };
+  return {
+    model: codexModel?.id ?? '',
+    effort: nearestEffort(codexModel?.efforts ?? [], draft.codexSettings?.effort ?? 'medium'),
+    access: draft.codexSettings?.access ?? 'ask',
+    context: '200k',
+    fast: false,
+  };
+}
+
 const SPEEDS = [
   { id: 'off', name: 'Standard', hint: 'Normal speed and price' },
   { id: 'on', name: 'Fast', hint: 'Quicker answers, costs more' },
@@ -507,13 +587,22 @@ const SPEEDS = [
 // What a message box holds: the words, and the ids of the images and other files added to them.
 export type Box = { text: string; images: string[]; files: string[] };
 
+// Codex sends text only. A reply uses the settings of the thread, never draft overrides.
+export const codexMessage = (
+  text: string,
+  { model, effort, access }: Pick<Settings, 'model' | 'effort' | 'access'>,
+): NewMessage => ({ text, images: [], files: [], model, effort, access, context: '200k', fast: false });
+
 type ComposerProps = {
   placeholder: string;
   // The box does not keep what it holds. Whoever shows it does, so it can outlive the screen.
   value: Box;
   onChange: (change: (value: Box) => Box) => void;
   settings: Settings;
-  onSettings: (settings: Settings) => void;
+  // Without this, settings are fixed for the life of the thread.
+  onSettings?: (settings: Settings) => void;
+  agent?: Thread['agent'];
+  blocked?: boolean;
   onSend: (message: Box) => Promise<unknown>;
   // What Claude can run, suggested while a `/name` is being typed.
   commands: Command[];
@@ -547,22 +636,27 @@ export function Composer({
   onChange,
   settings,
   onSettings,
+  agent = 'claude',
+  blocked,
   onSend,
   commands,
   canSendEmpty,
   textOnly,
-  noAttachments = textOnly,
+  noAttachments,
   onStop,
   autoFocus,
   sendLabel,
 }: ComposerProps) {
   const { text } = value;
+  const codex = agent === 'codex';
+  const wordsOnly = textOnly || codex;
+  const attachmentFree = noAttachments || wordsOnly;
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   // Files are uploaded as soon as they are added. These are the ids the server gave back.
   // While the box takes words only, files added before are set aside until it takes them again.
-  const images = noAttachments ? [] : value.images;
-  const files = noAttachments ? [] : value.files;
+  const images = attachmentFree ? [] : value.images;
+  const files = attachmentFree ? [] : value.files;
   const [uploading, setUploading] = useState(0);
   // A file is being dragged over the page.
   const [dragging, setDragging] = useState(false);
@@ -571,14 +665,14 @@ export function Composer({
   // Nothing is suggested while the box takes words only.
   const list = useSuggestions(
     box,
-    (caret) => (textOnly ? null : suggest(commands, text, caret)),
+    (caret) => (wordsOnly ? null : suggest(commands, text, caret)),
     (command: Command) => `/${command.name}`,
   );
   const clean = text.trim();
-  const ready = Boolean(clean || images.length || files.length || canSendEmpty) && !sending && !uploading;
+  const ready = Boolean(clean || images.length || files.length || canSendEmpty) && !sending && !uploading && !blocked;
   // Pasting, dropping and the attach button all end up here. Whether this did anything with the files.
   const attach = (list: Iterable<File>) => {
-    const picked = noAttachments ? [] : [...list];
+    const picked = attachmentFree ? [] : [...list];
     if (!picked.length) return false;
     setError('');
     setUploading((count) => count + picked.length);
@@ -615,7 +709,7 @@ export function Composer({
       window.removeEventListener('drop', dropped);
     };
   }, []);
-  const models = useApp((state) => state.models);
+  const models = useApp((state) => (codex ? state.codexModels : state.models));
   const model = models.find((option) => option.id === settings.model);
   // A model the list does not have (a proxy model while the proxy is away) keeps every level on offer.
   const efforts = EFFORTS.filter((option) => model?.efforts.includes(option.id) ?? true);
@@ -638,7 +732,7 @@ export function Composer({
   };
   return (
     <div className="relative rounded-xl border border-border bg-card shadow-sm focus-within:border-primary">
-      {dragging && !noAttachments && (
+      {dragging && !attachmentFree && (
         <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center rounded-xl border-2 border-dashed border-primary bg-card/90 text-sm font-medium text-primary">
           Drop files to attach
         </div>
@@ -651,7 +745,7 @@ export function Composer({
               key={id}
               onRemove={() => onChange((value) => ({ ...value, images: value.images.filter((other) => other !== id) }))}
             >
-              <Picture id={id} className="size-16 object-cover" />
+              <Picture src={imageUrl(id)} className="size-16 object-cover" />
             </Removable>
           ))}
           {files.map((id) => (
@@ -697,7 +791,7 @@ export function Composer({
       />
       {error && <p className="px-3.5 pb-1 text-xs text-rose-500">{error}</p>}
       <div className="flex items-center gap-0.5 px-1.5 pb-1.5">
-        {!noAttachments && (
+        {!attachmentFree && (
           <>
             <input
               ref={picker}
@@ -721,29 +815,32 @@ export function Composer({
             </button>
           </>
         )}
-        <Picker
-          icon={<Sparkles size={14} className="text-primary" />}
-          value={settings.model}
-          options={models}
-          onChange={(id) => {
-            const picked = models.find((option) => option.id === id)!;
-            onSettings({ ...settings, model: id, effort: nearestEffort(picked.efforts, settings.effort) });
-          }}
-        />
+        {onSettings && !codex && (
+          <Picker
+            icon={<Sparkles size={14} className="text-primary" />}
+            value={settings.model}
+            options={models}
+            search="Search models"
+            onChange={(id) => {
+              const picked = models.find((option) => option.id === id)!;
+              onSettings({ ...settings, model: id, effort: nearestEffort(picked.efforts, settings.effort) });
+            }}
+          />
+        )}
         {/* Only the levels the model has. Not there for a model whose thinking cannot be set.
             Nudged left on phones so the menus stay on screen. */}
-        {efforts.length > 0 && (
+        {onSettings && (!codex || model) && efforts.length > 0 && (
           <Picker
             icon={<Brain size={14} />}
             // A level saved before the model's levels were known shows as the one that will run.
             value={model ? nearestEffort(model.efforts, settings.effort) : settings.effort}
             options={efforts}
             onChange={(effort) => onSettings({ ...settings, effort })}
-            menuClass="-left-20 sm:left-0"
+            menuClass={codex ? undefined : '-left-20 sm:left-0'}
             labelClass={ICON_ON_PHONE}
           />
         )}
-        {model?.bigContext && (
+        {onSettings && !codex && model?.bigContext && (
           <Picker
             icon={<Layers size={14} />}
             value={settings.context}
@@ -753,7 +850,7 @@ export function Composer({
             labelClass={ICON_ON_PHONE}
           />
         )}
-        {model?.fast && (
+        {onSettings && !codex && model?.fast && (
           <Picker
             icon={<Zap size={14} className={settings.fast ? 'text-primary' : ''} />}
             value={settings.fast ? 'on' : 'off'}
@@ -763,21 +860,28 @@ export function Composer({
             labelClass="hidden"
           />
         )}
-        <Picker
-          icon={<ShieldCheck size={14} />}
-          value={settings.access}
-          options={ACCESS}
-          onChange={(access) => onSettings({ ...settings, access: access as Access })}
-          menuClass="-left-40 sm:left-0"
-          labelClass={ICON_ON_PHONE}
-        />
+        {onSettings && (
+          <Picker
+            icon={<ShieldCheck size={14} />}
+            value={settings.access}
+            options={codex ? CODEX_ACCESS : ACCESS}
+            onChange={(access) => onSettings({ ...settings, access: access as Access })}
+            menuClass={codex ? undefined : '-left-40 sm:left-0'}
+            labelClass={ICON_ON_PHONE}
+          />
+        )}
+        {codex && onSettings && model && (
+          <span className="min-w-0 truncate px-2 text-sm text-muted-foreground" title={model.name}>
+            {model.name}
+          </span>
+        )}
         <div className="flex-1" />
         {onStop && (
           <button
             type="button"
             onClick={onStop}
             aria-label="Stop"
-            title="Stop Claude"
+            title={`Stop ${agentName(agent)}`}
             className="mr-1 grid size-8 shrink-0 place-items-center rounded-full bg-rose-500/10 text-rose-500 hover:bg-rose-500/20"
           >
             <Square size={13} fill="currentColor" />
@@ -848,10 +952,13 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
   const channelId = channel.id;
   const draft = useDraft(draftId);
   const edit = (patch: Partial<Draft>) => editDraft(draftId, { channelId, ...patch });
-  const settings = { ...NEW_THREAD, ...draft.settings };
+  const agent = draft.agent ?? 'claude';
+  const codex = agent === 'codex';
+  const codexModel = useApp((state) => state.codexModels[0]);
+  const settings = newThreadSettings(draft, codexModel);
   const place = draft.place ?? PLACES[0].id;
   const visibility = draft.visibility ?? 'private';
-  const commands = useCommands(`channel=${channelId}`);
+  const commands = useCommands(codex ? undefined : `channel=${channelId}`);
   const places = usePlaces(channelId);
   const branches = places.branches.map(branchOption);
   // A worktree is easier to tell by what its last thread was about than by its branch. The worktrees used
@@ -903,6 +1010,16 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
         <span className="min-w-0 flex-1 truncate">
           New thread in <b className="text-foreground">#{channel.name}</b>.
         </span>
+        {codexModel && (
+          <Picker
+            icon={<Sparkles size={14} />}
+            value={agent}
+            options={AGENTS}
+            onChange={(agent) => edit({ agent: agent as Thread['agent'] })}
+            menuClass="right-0"
+            fullLabel
+          />
+        )}
         <Link
           to="/c/$channelId"
           params={{ channelId }}
@@ -911,17 +1028,35 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
           Cancel
         </Link>
       </div>
+      {codex && !codexModel && (
+        <p className="mb-2 text-xs text-muted-foreground">
+          Codex is unavailable.{' '}
+          <button type="button" onClick={() => edit({ agent: 'claude' })} className="text-primary underline">
+            Switch to Claude
+          </button>
+        </p>
+      )}
+      {codex && attachedTo(draft) > 0 && (
+        <p className="mb-2 text-xs text-muted-foreground">Codex only takes text. Attachments will not be sent.</p>
+      )}
       <Composer
         autoFocus
-        placeholder="What should Claude work on?"
+        agent={agent}
+        blocked={codex && !codexModel}
+        placeholder={`What should ${agentName(agent)} work on?`}
         value={draft}
         onChange={(change) => edit(change(draftOf(draftId)))}
         settings={settings}
-        onSettings={(settings) => edit({ settings })}
+        onSettings={(settings) => {
+          const { access, effort } = settings;
+          edit(codex ? { codexSettings: { access, effort } } : { settings });
+        }}
         commands={commands}
         onSend={async (message) => {
           const where = fresh ? { from } : { path };
-          const thread = await createThread({ channelId, ...message, visibility, ...where, ...settings });
+          const body = codex ? { ...codexMessage(message.text, settings), agent } : { ...message, ...settings };
+          const thread = await createThread({ channelId, visibility, ...where, ...body });
+          if (codex) dropDraft(draftId);
           void navigate({ to: '/c/$channelId/t/$threadId', params: { channelId, threadId: thread.id }, replace: true });
         }}
       />
@@ -952,9 +1087,57 @@ export function PinButton({ thread, className = '' }: { thread: Thread; classNam
   );
 }
 
+// Runs `then` once a finger has rested on the element for a while. A finger that moves to scroll lets go, as the
+// browser cancels its touch. Android asks for its own menu at that moment, which starts it right away instead,
+// and an iPhone gets a timer. The click that ends the press does nothing more.
+function useLongPress(then?: () => void) {
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const touching = useRef(false);
+  const fired = useRef(false);
+  if (!then) return {};
+  const release = () => {
+    clearTimeout(timer.current);
+    touching.current = false;
+  };
+  const fire = () => {
+    release();
+    fired.current = true;
+    then();
+  };
+  return {
+    onPointerDown: (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      touching.current = true;
+      fired.current = false;
+      timer.current = setTimeout(fire, 450);
+    },
+    onPointerUp: release,
+    onPointerCancel: release,
+    onContextMenu: (e: MouseEvent) => {
+      if (!touching.current) return;
+      e.preventDefault();
+      fire();
+    },
+    onClickCapture: (e: MouseEvent) => {
+      if (!fired.current) return;
+      fired.current = false;
+      e.preventDefault();
+      e.stopPropagation();
+    },
+  };
+}
+
+type ThreadRowProps = {
+  thread: Thread;
+  // Whether it is ticked, while threads are being picked to delete. Undefined the rest of the time.
+  picked?: boolean;
+  // Ticks the thread or takes the tick off. A long press starts the picking with it, where that can happen.
+  onPick?: (id: string) => void;
+};
+
 // One thread in the list. A thread that needs this person stands out. The others stay calm: one that Claude
 // is busy in says for how long, and one with nothing new only keeps a hollow dot.
-export function ThreadRow({ thread: t }: { thread: Thread }) {
+export function ThreadRow({ thread: t, picked, onPick }: ThreadRowProps) {
   const seen = useApp((state) => state.seen);
   const me = useMe();
   const unread = useApp((state) => state.unread[t.id]);
@@ -968,21 +1151,44 @@ export function ThreadRow({ thread: t }: { thread: Thread }) {
   // Only whoever started it can delete it.
   const mine = t.createdBy === me.id;
   const [deleting, setDeleting] = useState(false);
+  // While threads are picked, a click ticks one of this person's own instead of opening it. Nothing else can be
+  // done to a row then.
+  const picking = picked !== undefined;
+  const swipes = mine && !picking;
+  // It stays on while picking, where a long press ticks like a tap: the click that ends the press that started
+  // the picking must not take the tick off again.
+  const press = useLongPress(mine && onPick ? () => onPick(t.id) : undefined);
+  // Cmd or Ctrl held deletes at once. Should that fail, it asks after all.
+  const trash = (e: MouseEvent) =>
+    e.metaKey || e.ctrlKey ? void deleteThread(t.id).catch(() => setDeleting(true)) : setDeleting(true);
   return (
     // On a touch screen, swiping the row left shows Delete: the row scrolls sideways and snaps open or shut, so the
     // browser does the dragging. With a mouse, a trash button shows on hover instead.
     <div
-      className={`group relative ${mine ? 'flex snap-x snap-mandatory overflow-x-hidden overscroll-x-contain [scrollbar-width:none] pointer-coarse:overflow-x-auto' : ''}`}
+      className={`group relative ${swipes ? 'flex snap-x snap-mandatory overflow-x-hidden overscroll-x-contain [scrollbar-width:none] pointer-coarse:overflow-x-auto' : ''}`}
     >
       <Link
         to="/c/$channelId/t/$threadId"
         params={{ channelId: t.channelId, threadId: t.id }}
-        className="block w-full shrink-0 snap-start border-b border-border px-3.5 py-3 hover:bg-muted"
-        activeProps={{ className: 'bg-muted' }}
-        inactiveProps={{ className: loud ? 'bg-primary/[0.07]' : '' }}
+        {...press}
+        onClick={(e) => {
+          if (!picking) return;
+          e.preventDefault();
+          if (mine) onPick?.(t.id);
+        }}
+        // Without this an iPhone answers a long press with a preview of the link.
+        className={`block w-full shrink-0 snap-start border-b border-border px-3.5 py-3 [-webkit-touch-callout:none] hover:bg-muted ${picking && !mine ? 'opacity-40' : ''}`}
+        activeProps={{ className: picking ? '' : 'bg-muted' }}
+        inactiveProps={{ className: loud || picked ? 'bg-primary/[0.07]' : '' }}
       >
         <span className={`flex items-center gap-2 ${pinned ? 'pr-8' : ''}`}>
-          {calm ? (
+          {picking && mine ? (
+            <span
+              className={`grid size-4 shrink-0 place-items-center rounded border ${picked ? 'border-primary bg-primary text-primary-foreground' : 'border-muted-foreground/50 bg-card'}`}
+            >
+              {picked && <Check size={12} strokeWidth={3} />}
+            </span>
+          ) : calm ? (
             <span className="size-2 shrink-0 rounded-full border border-muted-foreground/50" />
           ) : (
             <StatusDot status={t.status} />
@@ -1032,20 +1238,21 @@ export function ThreadRow({ thread: t }: { thread: Thread }) {
       </Link>
       {/* A pinned thread can be unpinned right in the list. The buttons lie on the row: a link cannot hold one. */}
       <div className="absolute top-1 right-1.5 flex">
-        {mine && (
+        {/* Shows on every row of this person's while Cmd or Ctrl is held, as a click deletes then. */}
+        {swipes && (
           <button
             type="button"
             aria-label="Delete thread"
-            title="Delete thread"
-            onClick={() => setDeleting(true)}
-            className="grid size-9 place-items-center rounded-md bg-muted text-muted-foreground opacity-0 group-hover:opacity-100 hover:text-rose-600 focus-visible:opacity-100 pointer-coarse:hidden"
+            title="Delete thread (hold ⌘ or Ctrl to skip asking)"
+            onClick={trash}
+            className="grid size-9 place-items-center rounded-md bg-muted text-muted-foreground opacity-0 group-hover:opacity-100 hover:text-rose-600 focus-visible:opacity-100 held:bg-rose-600 held:text-white held:opacity-100 pointer-coarse:hidden"
           >
             <Trash2 size={16} />
           </button>
         )}
-        {pinned && <PinButton thread={t} />}
+        {pinned && !picking && <PinButton thread={t} />}
       </div>
-      {mine && (
+      {swipes && (
         <button
           type="button"
           // Shuts the row again, so it is closed whether the thread is deleted or not.
@@ -1058,41 +1265,50 @@ export function ThreadRow({ thread: t }: { thread: Thread }) {
           Delete
         </button>
       )}
-      {deleting && <DeleteThread thread={t} onClose={() => setDeleting(false)} />}
+      {deleting && <DeleteThreads threads={[t]} onClose={() => setDeleting(false)} />}
     </div>
   );
 }
 
 const BUTTON = 'rounded-md border border-border px-3 py-1.5 text-sm font-medium hover:bg-muted disabled:opacity-50';
-const DANGER =
+export const DANGER =
   'rounded-md bg-rose-600 px-3 py-1.5 text-sm font-semibold text-white hover:opacity-90 disabled:opacity-50';
 
-// Asks before a thread is deleted for good. `onClose` runs when it is kept. Once it is deleted, the server tells
-// every screen and the thread is gone from them, this box with it.
-function DeleteThread({ thread, onClose }: { thread: Thread; onClose: () => void }) {
+type DeleteThreadsProps = { threads: Thread[]; onClose: () => void; onDeleted?: () => void };
+
+// Asks once before one or more threads are deleted for good, then deletes them all together. `onClose` runs when
+// they are kept, `onDeleted` once all are gone. The server tells every screen of each one it deletes, and the
+// thread is gone from them. One that could not be deleted stays, and the box says why.
+export function DeleteThreads({ threads, onClose, onDeleted }: DeleteThreadsProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const confirm = () => {
+  const one = threads.length === 1;
+  const confirm = async () => {
     setBusy(true);
-    deleteThread(thread.id).catch((err: Error) => {
-      setBusy(false);
-      setError(err.message);
-    });
+    const done = await Promise.allSettled(threads.map((t) => deleteThread(t.id)));
+    const failed = done.flatMap((d) => (d.status === 'rejected' ? [(d.reason as Error).message] : []));
+    if (!failed.length) return onDeleted?.();
+    setBusy(false);
+    setError(one ? failed[0] : `${failed.length} could not be deleted: ${failed[0]}`);
   };
+  const trees = threads.some((t) => t.path);
   return (
-    <Popup title="Delete this thread?">
+    <Popup title={one ? 'Delete this thread?' : `Delete ${threads.length} threads?`}>
       <p className="text-sm break-words text-muted-foreground">
-        “{thread.title}” and everything in it will be deleted for good, for everyone.
-        {thread.path &&
-          ' Its worktree and branch go too, with any changes in them, unless another thread still works there.'}
+        {one ? `“${threads[0].title}” and everything in it` : 'They and everything in them'} will be deleted for good,
+        for everyone.
+        {trees &&
+          (one
+            ? ' Its worktree and branch go too, with any changes in them, unless another thread still works there.'
+            : ' Their worktrees and branches go too, with any changes in them, unless another thread still works there.')}
       </p>
       {error && <p className="text-sm text-rose-500">{error}</p>}
       <div className="flex justify-end gap-2">
         <button type="button" autoFocus className={BUTTON} onClick={onClose}>
-          Keep it
+          {one ? 'Keep it' : 'Keep them'}
         </button>
-        <button type="button" disabled={busy} className={DANGER} onClick={confirm}>
-          {busy ? 'Deleting…' : 'Delete'}
+        <button type="button" disabled={busy} className={DANGER} onClick={() => void confirm()}>
+          {busy ? 'Deleting…' : one ? 'Delete' : `Delete ${threads.length}`}
         </button>
       </div>
     </Popup>
@@ -1179,14 +1395,16 @@ export function ThreadMenu({ thread }: { thread: Thread }) {
               <SquarePen size={15} className="text-muted-foreground" />
               Rename
             </button>
-            <button type="button" className={row} disabled={naming} onClick={rename}>
-              {naming ? (
-                <LoaderCircle size={15} className="animate-spin text-muted-foreground" />
-              ) : (
-                <Sparkles size={15} className="text-muted-foreground" />
-              )}
-              {naming ? 'Thinking of a name…' : 'New name from Claude'}
-            </button>
+            {thread.agent !== 'codex' && (
+              <button type="button" className={row} disabled={naming} onClick={rename}>
+                {naming ? (
+                  <LoaderCircle size={15} className="animate-spin text-muted-foreground" />
+                ) : (
+                  <Sparkles size={15} className="text-muted-foreground" />
+                )}
+                {naming ? 'Thinking of a name…' : 'New name from Claude'}
+              </button>
+            )}
             <button type="button" className={`${row} text-rose-600`} onClick={() => ask('delete')}>
               <Trash2 size={15} />
               Delete
@@ -1196,7 +1414,7 @@ export function ThreadMenu({ thread }: { thread: Thread }) {
         </>
       )}
       {asking === 'rename' && <RenameThread thread={thread} onClose={() => setAsking(null)} />}
-      {asking === 'delete' && <DeleteThread thread={thread} onClose={() => setAsking(null)} />}
+      {asking === 'delete' && <DeleteThreads threads={[thread]} onClose={() => setAsking(null)} />}
     </div>
   );
 }

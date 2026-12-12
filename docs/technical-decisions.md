@@ -1,6 +1,6 @@
 # Technical decisions
 
-Last updated: 2026-10-21
+Last updated: 2026-11-06
 
 ## What we are building
 
@@ -19,7 +19,7 @@ The decisions below are based on reading their source code. We learn from their 
 
 ## Decision 1: Claude first
 
-We support Claude Code only at the start. Other agents (Codex, OpenCode, pi) come later. Other models can already be used through Claude Code (Decision 14).
+We started with Claude Code and it is still the default. Other models can be used through Claude Code (Decision 14). Codex is a separate, opt-in agent for manual threads (Decision 17).
 
 Why:
 
@@ -44,7 +44,7 @@ The patterns we take from T3 Code:
 2. **Translate before sending to any screen.** Raw SDK messages are turned into our own events. Each event carries the whole item (for example the full chat bubble as it looks now) with a stable id, so receiving the same event twice is harmless.
 3. **A permission prompt is a paused function call.** `canUseTool` creates a promise, stores it under a request id, and waits. The UI shows the question. The answer resolves the promise.
 4. **Number everything, then fan out.** Every event is saved to a log and gets a number that only goes up. After saving, it is sent to every device subscribed to that thread over a WebSocket.
-5. **Late joiners get a snapshot plus the rest.** A device that opens a thread mid-turn gets the current state stamped with a number, then only the events after that number. The server starts listening for that device first and takes the snapshot second, so nothing falls in the gap.
+5. **Late joiners get a snapshot plus the rest.** A device that opens a thread mid-turn gets the current state stamped with a number, then only the events after that number. The server starts listening for that device first and takes the snapshot second, so nothing falls in the gap. The snapshot is not the whole thread: see the thread rows under Decision 4.
 6. **Messages go straight in.** Several people can send to the same thread. A message is handed to Claude right away. If Claude is busy it picks the message up when it can, sometimes inside the turn that is already running.
 7. **Stop and resume.** Stop interrupts and closes the Claude process. The next message starts a new process that resumes the same session.
 
@@ -97,7 +97,7 @@ Why:
 
 - **No Next.** The server must be one long-running process, because it holds the Claude process per thread, paused permission prompts and connected sockets in memory. Next is built around short request handlers.
 - **TanStack Router** type checks links and URL parameters, so a renamed route fails the build instead of breaking for a user.
-- **zustand** holds what the web app knows, in two stores. `store.ts` has what the server sent (repositories, threads, people, the open thread). `drafts.ts` has what someone typed and has not sent yet, and saves it in the browser's local storage. A screen reads only the parts it shows, so typing or a streaming answer does not draw every screen again.
+- **zustand** holds what the web app knows, in two stores. `store.ts` has what the server sent (repositories, threads, people, the open thread). `drafts.ts` has what someone typed and has not sent yet, and saves it in the browser's local storage. A screen reads only the parts it shows, so typing or a streaming answer does not draw every screen again. The same goes inside a screen: in a thread, only the message box reads the draft, so typing does not draw the thread again. A thread also draws only its last 100 rows, and 100 more each time the reader scrolls near the top. A long thread has thousands, and drawing them all made every keystroke and every streamed chunk slow. The server sends rows the same way. Opening a thread gets its last 100 rows (with the steps inside their subagent cards), plus the to-do list and anything still going on, however far back it started. Once the reader has scrolled through what the browser has, it asks for the 100 rows before (`GET /api/threads/:id/items?before=`). A finished tool card also comes without what went in and out. That is most of a thread (97% of a 10MB one), and it only shows on a card someone opens, so the card asks for it then (`GET /api/threads/:id/items/:itemId`). The longest threads went from 10 to 25MB on opening to under 400KB.
 - **Vite+** is one tool for what would otherwise be five. It came out as 1.0 on 2026-09-28, so it is new. The tools inside it (Vite, Vitest, Oxlint, Oxfmt) are mature, and going back to them directly is a small change. T3 Code uses the same setup.
 - **No build step for the server or shared code.** Node runs the TypeScript files directly.
 
@@ -135,6 +135,7 @@ Why:
 
 - One machine, one file, nothing to install or run next to the server. We have no reason to want Postgres.
 - `better-sqlite3` answers right away instead of "later" (it is synchronous). That lets the server sign a browser up for a thread and read what is in the thread in one step, with nothing able to slip in between.
+- Because every query holds up the whole server, writes must not wait for the disk to flush. The file runs in WAL mode with `synchronous = NORMAL`: a write is appended to `acocrew.db-wal` and the disk is flushed only now and then (a "checkpoint"), not on every write. A power cut can lose the last few writes but never breaks the file. Without this, the server stalled for 10+ seconds while other programs kept the disk busy (issue #40). To copy the database by hand, stop the server first or use SQLite's `.backup`, since recent writes may still be only in `acocrew.db-wal`.
 
 Tables:
 
@@ -188,6 +189,18 @@ A file that is not an image (a zip, a PDF, a spreadsheet) cannot go inside the m
 4. When the message is handed to Claude, the server copies each file into `.attachments/` in the folder the thread works in, and ends the words with "Attached files:" and a line per path. That folder has a `.gitignore` of `*`, so the files are never committed by accident.
 
 Left out for now: images and files that were uploaded but never sent are never cleaned up, and a file cannot be downloaded again from a sent message.
+
+## How Claude shows a picture, a page or a drawing
+
+Claude can show people an image (PNG, JPEG, GIF, WebP, SVG), an HTML page or an Excalidraw drawing in its reply. It is the same idea as T3 Code: Claude saves the file where it works and writes `![title](path)`. The instructions of the acocrew tools tell it so.
+
+1. Before the message is drawn, a step in the web app (`shown.tsx`) points every image whose source is a file path at `GET /api/threads/<id>/shown?path=<path>`. Images from other sites stay blocked, so a reply cannot leak data by loading an address someone planted in a file Claude read.
+2. The server (`shown.ts`) gives the file back only if it is one of those kinds, at most 25MB, and inside the thread's folder once links are followed (the repository's folder for a thread with no worktree). Anything else is "not found", the same as a thread the person may not see.
+3. Every file comes with a `Content-Security-Policy` that has `sandbox`. An HTML page runs its scripts, but with an origin of its own: it cannot read the login cookie, the app's storage or the API, also when it is opened in a tab of its own. It can still reach other sites, so a page that loads a chart library from a CDN works.
+4. The web app picks how to show it from the ending. An image shows as an image, a page in a sandboxed frame, a drawing as a picture made by Excalidraw's own `exportToSvg`. Excalidraw is big, so it loads only when a reply has a drawing, and its fonts are copied into the build so drawing never asks a CDN.
+5. A click on an image or a drawing opens it big over the page, the same popup as attached images. It zooms with the wheel, a pinch, a double click or the buttons, and drags.
+
+The file is read each time it is shown, so a reply shows the file as it is now. If Claude changes or deletes it later, older replies change too.
 
 ## How the message box knows what Claude can run
 
@@ -389,7 +402,7 @@ Not built: editing or deleting a message, images, reactions, tagging in a messag
 
 ## Decision 14: Other models come through a proxy, with Claude Code still doing the work
 
-Decision 1 stands: Claude Code is the only agent. But it can talk to models that are not Claude's. A model proxy is a program on the machine that answers like Anthropic's API and passes each call on to another provider. We use CLIProxyAPI, with OpenCode Go in it. Claude Code is pointed at the proxy instead of Anthropic, so nothing else in acocrew changes: same translator, same approvals, same threads.
+Claude Code can talk to models that are not Claude's. A model proxy is a program on the machine that answers like Anthropic's API and passes each call on to another provider. We use CLIProxyAPI, with OpenCode Go in it. Claude Code is pointed at the proxy instead of Anthropic, so nothing else in acocrew changes: same translator, same approvals, same threads.
 
 - **Which model goes where.** Claude's own models (`MODELS` in the shared package) go to Anthropic with the machine's Claude login, as before. Any other model goes to the proxy. The model picker shows Claude's models, then whatever the proxy lists (`GET /api/models`, asked again at most once a minute). The server only takes a model one of the two offers, and only asks the proxy when the model is not Claude's, so a proxy that is away never holds up a Claude thread.
 - **How Claude is started for a proxy model.** Its settings point `ANTHROPIC_BASE_URL` at the proxy and fill all three of Claude Code's model slots: Opus and Sonnet with the picked model, Haiku with the "model for side jobs" (Claude Code uses that slot for small jobs of its own). The proxy's key goes in as `ANTHROPIC_AUTH_TOKEN` in the environment of that one process, not in its settings, so it does not show in the list of running programs. Claude Code puts that token ahead of the machine's own Claude login. Fast mode and the 200k/1M choice are Claude's, so they are not offered. Instead each proxy model keeps in view what it really can: the proxy lists that size (from `max-context-length` in its config) and Claude is started with `CLAUDE_CODE_MAX_CONTEXT_TOKENS` set to it. Without it, Claude Code takes a model it does not know for 200K and summarizes the conversation there, while most Go models hold about 1M. The context bar shows the same size. Starting Claude cannot wait for the proxy, so the size is the one the proxy gave last: every message asks the proxy first, and only an automation run right after the server started can find no size yet, and then runs at 200K.
@@ -404,13 +417,32 @@ Not built: more than one proxy.
 
 So one thread can hand work to others that people can watch and reply to, instead of subagents hidden inside it. Claude gets four tools: `start_thread`, `list_threads`, `read_thread` and `send_message` (`apps/server/src/tools.ts`).
 
-- **Tools inside the server, not a command line program.** The Claude Agent SDK can run tools in our own process (an "MCP server" made with `createSdkMcpServer`). Each Claude process gets its own set, made for its thread, so the tools know who is asking without any login or token. A command line program would have needed its own way to log in, since every route wants a browser's login cookie. t3code does the same thing over HTTP with a token per session, because it runs several kinds of agents. We only run Claude through the SDK.
+- **Tools inside the server, not a command line program.** The Claude Agent SDK can run tools in our own process (an "MCP server" made with `createSdkMcpServer`). Each Claude process gets its own set, made for its thread, so the tools know who is asking without any login or token. A command line program would have needed its own way to log in, since every route wants a browser's login cookie. t3code does the same thing over HTTP with a token per session, because it runs several kinds of agents. These tools are provided to Claude threads through the SDK.
 - **Whose eyes.** The tools act as the person who owns the calling thread. `start_thread` and `list_threads` stay in its repository, while `read_thread` and `send_message` take any thread id within reach. What a tool gives back shows in the calling thread, so the tools only reach a thread that everyone who sees the calling thread also sees (Decision 11): from a public thread only public threads, from a private one what its owner and the people it is shared with all see. Otherwise anyone who can write in a public thread could have Claude read its owner's private threads into it. A started thread belongs to the owner and is seen by exactly the same people as the calling thread (same visibility, shared with the same people). Claude cannot pick otherwise: fewer viewers would let the new thread reach threads the calling thread's viewers cannot see, and who sees a thread is for its owner to decide. What Claude sends shows as the owner's message.
-- **Defaults.** A new worktree from the branch the start screen offers first: the remote's main branch, fetched first so it has the newest commits. Opus 5.5, medium reasoning, 1M, fast mode off, and the calling thread's access: full access, or Ask first from a thread on Ask first. Claude can change each one, and a change shows in the approval card of a thread on Ask first. `worktree: "this"` starts the thread in the calling thread's own folder, for when someone asks for a new session "in this worktree".
+- **Defaults.** A new worktree from the branch the start screen offers first: the remote's main branch, fetched first so it has the newest commits. Opus 5.5, medium reasoning, 1M, fast mode off, and the calling thread's access: full access, or Ask first from a thread on Ask first. Claude can change each one for a Claude thread, and a change shows in the approval card of a thread on Ask first. Pass `agent: "codex"` to start a Codex thread instead, using Codex’s configured model and context. It still inherits the calling thread’s access unless explicitly changed. `worktree: "this"` starts the thread in the calling thread's own folder, for when someone asks for a new session "in this worktree".
 - **Same checks as a person.** Starting and sending go through the same code as the routes (`startThread`, `runner.send`), with the same check that the model is offered. In a thread on Ask first, every tool call waits for a yes like any other action.
 - **How Claude knows.** A few lines of instructions come with the tools (the MCP server's `instructions`), and the tools are always loaded rather than hidden behind tool search. In a live run, Haiku told "start a new acocrew session from this worktree" picked `worktree: "this"` on its own.
 
 Not built: telling a thread when one it started finishes, threads in other repositories, marking a message as written by another thread, showing which thread started which, and a limit on how many threads a thread can start.
+
+## Decision 16: Statistics are worked out from Claude Code's and Codex's own logs
+
+Admins have a Statistics page (in the menu under their name, between Settings and Log out). It shows what the machine's Claude Code and Codex would have cost at API prices over the last 30 days: the total, a bar per day, and a row per model. It is the same idea as t3code's usage page.
+
+- **Where the numbers come from** (`apps/server/src/usage.ts`). Both programs keep a log of every session in the home folder (`~/.claude/projects` and `~/.codex/sessions`), with the tokens each model call took. The server reads the log files changed in the last 30 days, one line at a time, and parses only the lines that carry usage. So it counts everything run on the machine, also outside acocrew, which is why only admins see it (`GET /api/usage`).
+- **Counting each call once.** Claude Code writes one line per piece of an answer and repeats the answer's usage on each, and a resumed session copies earlier lines into its new file. A call is counted once by its message and request id. Codex sometimes says the same count twice in a row, and a forked Codex session starts with its parent's lines copied in. Both are skipped.
+- **Prices** come from LiteLLM's public price list (the one t3code and ccusage use), fetched at most once a day. A cache write kept for an hour is priced at its own, higher price, since Claude Code's log says which ones were. A model the list does not know shows "No price" and adds nothing.
+- **Speed.** The first look after the server starts reads everything (about 7GB and 25 to 40 seconds on the main machine). The server keeps what each file said, and reads a file again only when its size or time changed, so the next look takes under a second. What it keeps is about 70MB.
+- It is an estimate: a subscription is not billed per token, and the logs do not say which price tier served a call.
+
+Not built: picking another range than 30 days, and a split per person or per thread.
+
+## Decision 17: Codex is a separate, opt-in agent for manual threads
+
+- **Server setup.** Install `codex` on the server’s PATH (verified with `0.160.0`). If the CLI is there when acocrew starts, the new-thread picker offers Codex. It uses the account’s regular Codex setup, normally `~/.codex`, including its login and whatever provider it is configured to use. There are no acocrew-specific Codex settings. Claude is still the default.
+- **Thread settings.** The request to start a thread can select Claude or Codex. The app saves that choice and never changes it on replies. `GET /api/models?agent=codex` offers “Codex default” when the CLI is available. New threads leave the model choice to Codex. On resume, Codex restores the saved model and provider from its own history. The existing model list stays for Claude, including its proxy models. Codex replies keep the effort and access picked at the start. Messages are text only. Codex picks its own context window and does not use Claude's fast mode. Codex threads start with the first line as their title and can be renamed by hand. Claude's slash commands and automatic titles do not run there.
+- **Turns and approvals.** The server sends a prompt to a native Codex process, which handles its own provider routing. It starts a process for each turn, saving the native thread ID so the next turn can resume after a restart. If the server crashed before Codex wrote any history for a newly allocated ID, even if it created an empty file, the next message can start a fresh native session without replaying the previous prompt. An established ID is never discarded automatically. If a previous install used a separate Codex home, its sessions still live there; the standard Codex `CODEX_HOME` setting can point the service back to it. Codex tool cards and messages use the same saved history and WebSocket updates as Claude. acocrew keeps local hooks, plugins, and MCP tools off, and does not pass provider credentials into model-run shell commands. Ask first lets people approve or decline supported requests; it does not support Always allow or Claude's typed question answers. Full access runs without those approval prompts. A restart closes outstanding prompts; they are not sent again. If App Server disappears before it confirms an active turn is over, acocrew reports a cleanup failure instead of claiming Stop succeeded or removing the worktree.
+- **Starting from a thread.** The acocrew `start_thread` tool can start Codex threads when asked; leaving the agent out still starts Claude. Codex threads do not get acocrew MCP tools themselves. Automations still start Claude threads. The `send_message` tool cannot send to a Codex thread; send to it from the app.
 
 ## UI direction: the Inbox layout
 

@@ -9,6 +9,8 @@ import {
   type Thread,
 } from '@acocrew/shared';
 import type {
+  HookCallback,
+  SessionCronSummary,
   McpServerConfig,
   Options,
   PermissionResult,
@@ -19,6 +21,7 @@ import { eq, isNull, ne } from 'drizzle-orm';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { CodexTeardownError, type CodexTurn } from './codex.ts';
 import { loadItems, saveItem, threadCols, type Db, type StoredThread } from './db.ts';
 import { branchOf } from './git.ts';
 import type { Hub } from './hub.ts';
@@ -65,6 +68,8 @@ type Session = {
   failed: boolean;
   // Background work Claude is waiting on, in its own words.
   tasks: string[];
+  // When Claude has asked to be woken up (ScheduleWakeup, CronCreate, /loop). The timers live in the process.
+  wakeups: SessionCronSummary[];
   // Since when Claude has been at it without a break. Null while it has nothing going on or waits for the user.
   since: number | null;
   // Approval prompts and questions waiting for the user: tool id -> how to hand over the answer.
@@ -72,6 +77,17 @@ type Session = {
   // We closed it on purpose, so whatever it still says is ignored.
   closed: boolean;
   idle?: NodeJS.Timeout;
+};
+
+// One queue per Codex thread. Each turn gets its own child; its teardown must finish before the next turn.
+type CodexSession = {
+  input: NewMessage[];
+  abort: AbortController;
+  run: Promise<void>;
+  live: Map<string, Item>;
+  asks: Session['asks'];
+  since: number | null;
+  teardownError?: CodexTeardownError;
 };
 
 // A Claude process with nothing to do for this long is closed. The next message starts a new one.
@@ -108,11 +124,24 @@ function launchOptions({ model, effort, context, fast }: NewMessage, proxy: Prox
     settings: {
       // Always said out loud, so the server user's own Claude settings cannot switch fast mode on.
       fastMode: Boolean(spec?.fast && fast),
+      // The same goes for auto-compaction. Without it a long thread fills its context window and stops with
+      // "Prompt is too long", and the command to switch it back on is hidden here.
+      autoCompactEnabled: true,
       env: { ...env, ...routed?.env },
     },
     login: routed?.login,
   };
 }
+
+// How a scheduled wakeup reads in the thread. A one-time one is a cron line for a single minute of the day.
+function wakeupLine({ schedule, recurring }: SessionCronSummary) {
+  const [minute, hour] = schedule.split(' ');
+  if (recurring) return `Wakes up on a repeating schedule (${schedule})`;
+  return `Wakes up at ${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`;
+}
+
+// Everything Claude still has going on that will make it speak up by itself.
+const pending = (session: Session) => [...session.tasks, ...session.wakeups.map(wakeupLine)];
 
 // A list you can keep adding to while someone else is reading from it.
 function queue<T>() {
@@ -147,10 +176,25 @@ export function createRunner(
   files: Files,
   proxy: ProxyNow,
   tools: (threadId: string) => McpServerConfig,
+  codex?: CodexTurn,
 ) {
   const sessions = new Map<string, Session>();
   // Each thread's last process, until it has really exited. Closed or not, it can still be writing the conversation.
   const exits = new Map<string, Promise<unknown>>();
+  const codexSessions = new Map<string, CodexSession>();
+  let codexClosing = false;
+  const folderAndSession = (threadId: string) =>
+    db
+      .select({
+        path: threads.path,
+        repo: channels.path,
+        sessionId: threads.sessionId,
+        pendingRollout: threads.codexPendingRollout,
+      })
+      .from(threads)
+      .innerJoin(channels, eq(channels.id, threads.channelId))
+      .where(eq(threads.id, threadId))
+      .get()!;
 
   function addItem(threadId: string, item: Item) {
     saveItem(db, threadId, item);
@@ -167,7 +211,8 @@ export function createRunner(
   // Adds what is only known while the process runs to a stored thread row.
   const withLive = (row: StoredThread): Thread => {
     const session = sessions.get(row.id);
-    return { ...row, tasks: session?.tasks ?? [], since: session?.since ?? null };
+    const codexSession = codexSessions.get(row.id);
+    return { ...row, tasks: session ? pending(session) : [], since: session?.since ?? codexSession?.since ?? null };
   };
 
   // Saves a change to a thread and tells everyone who sees it. `news` is a change people want to look at: it moves the
@@ -206,9 +251,10 @@ export function createRunner(
     const session = sessions.get(threadId);
     if (!session) return;
     const waitingOnUser = session.asks.size > 0;
-    const quiet = !session.busy && !session.tasks.length && !waitingOnUser;
+    const tasks = pending(session);
+    const quiet = !session.busy && !tasks.length && !waitingOnUser;
     let status: Status = 'done';
-    if (session.tasks.length) status = 'waiting';
+    if (tasks.length) status = 'waiting';
     if (session.busy) status = 'working';
     if (quiet && session.failed) status = 'failed';
     if (waitingOnUser) status = 'needs';
@@ -217,7 +263,7 @@ export function createRunner(
     clearTimeout(session.idle);
     if (quiet) session.idle = setTimeout(() => close(threadId), IDLE_MS).unref();
 
-    const shown = JSON.stringify([status, session.tasks]);
+    const shown = JSON.stringify([status, tasks]);
     if (shown === lastShown.get(threadId)) return;
     lastShown.set(threadId, shown);
     setThread(threadId, { status });
@@ -228,12 +274,7 @@ export function createRunner(
     // Kept as it is, so that `send` can tell a change by comparing it with the same function's answer.
     const options = launchOptions(message, proxy);
     const { login, ...launch } = options;
-    const { path, repo, sessionId } = db
-      .select({ path: threads.path, repo: channels.path, sessionId: threads.sessionId })
-      .from(threads)
-      .innerJoin(channels, eq(channels.id, threads.channelId))
-      .where(eq(threads.id, threadId))
-      .get()!;
+    const { path, repo, sessionId } = folderAndSession(threadId);
     const folder = path ?? repo;
     const before = loadItems(db, threadId).find((item) => item.kind === 'todos');
     const input = queue<SDKUserMessage>();
@@ -282,6 +323,14 @@ export function createRunner(
       return { ...allow, updatedPermissions: rules };
     };
 
+    // At the end of every turn Claude says which wakeups it still has scheduled.
+    const onStop: HookCallback = async (hook) => {
+      if (hook.hook_event_name !== 'Stop' || session.closed) return {};
+      session.wakeups = hook.session_crons ?? [];
+      sync(threadId);
+      return {};
+    };
+
     // Two processes must not write one conversation, so this one waits until the thread's last one has exited
     // (after Stop it can take a few seconds to wind down). Messages wait in `input` meanwhile.
     const running = (exits.get(threadId) ?? Promise.resolve()).then(() => {
@@ -309,6 +358,7 @@ export function createRunner(
           canUseTool,
           includePartialMessages: true,
           mcpServers: { acocrew: tools(threadId) },
+          hooks: { Stop: [{ hooks: [onStop] }] },
           spawnClaudeCodeProcess,
         },
       });
@@ -324,6 +374,7 @@ export function createRunner(
       busy: false,
       failed: false,
       tasks: [],
+      wakeups: [],
       since: null,
       asks: new Map(),
       closed: false,
@@ -386,6 +437,9 @@ export function createRunner(
     if (msg.type === 'result') {
       session.busy = false;
       session.failed = msg.is_error && !wasAborted(msg);
+      // A turn that fails skips the Stop hook. A one-time wakeup may be what started it, and is gone then.
+      // Repeating ones stay until Claude deletes them.
+      if (msg.is_error) session.wakeups = session.wakeups.filter((cron) => cron.recurring);
       void noteBranch(threadId);
     }
     const used = contextUsed(msg);
@@ -420,6 +474,156 @@ export function createRunner(
     if (session) kill(session);
   }
 
+  function savePartial(threadId: string, session: CodexSession) {
+    for (const item of session.live.values()) addItem(threadId, item);
+    session.live.clear();
+  }
+
+  function answerCodex(threadId: string, session: CodexSession, itemId: string, answer: Answer | null) {
+    const resolve = session.asks.get(itemId);
+    if (!resolve) return false;
+    session.asks.delete(itemId);
+    resolve(answer);
+    if (!session.asks.size) {
+      session.since = Date.now();
+      setThread(threadId, { status: 'working' });
+    }
+    return true;
+  }
+
+  async function runCodex(threadId: string, session: CodexSession, runTurn: CodexTurn) {
+    const { signal } = session.abort;
+    try {
+      while (!signal.aborted && session.input.length) {
+        const { text, model, effort, access } = session.input.shift()!;
+        const { path, repo, sessionId, pendingRollout } = folderAndSession(threadId);
+        const result = await runTurn({
+          cwd: path ?? repo,
+          sessionId,
+          pendingRollout,
+          text,
+          model,
+          effort,
+          access,
+          signal,
+          onSession(id, pendingRollout) {
+            db.update(threads)
+              .set({ sessionId: id, codexPendingRollout: pendingRollout ?? null })
+              .where(eq(threads.id, threadId))
+              .run();
+          },
+          onItem(item, save) {
+            if (signal.aborted) return;
+            if (save) {
+              session.live.delete(item.id);
+              addItem(threadId, item);
+              if (item.kind === 'tool' && item.done) answerCodex(threadId, session, item.id, null);
+            } else {
+              const prior = session.live.get(item.id);
+              session.live.set(item.id, item);
+              if (item.kind === 'message' && prior?.kind === 'message' && item.text.startsWith(prior.text)) {
+                hub.toThread(threadId, {
+                  type: 'delta',
+                  itemId: item.id,
+                  text: item.text.slice(prior.text.length),
+                  threadId,
+                });
+              } else {
+                hub.toThread(threadId, { type: 'item', item, threadId });
+              }
+            }
+          },
+          onApproval(item) {
+            if (signal.aborted) return Promise.resolve(null);
+            return new Promise((resolve) => {
+              session.asks.set(item.id, resolve);
+              session.since = null;
+              addItem(threadId, item);
+              setThread(threadId, { status: 'needs' });
+            });
+          },
+        });
+        if (signal.aborted) return;
+        savePartial(threadId, session);
+        if (result === 'interrupted') {
+          cutShort(threadId, () => note('notice', `Stopped.${dropped(session)}`));
+          break;
+        }
+        void noteBranch(threadId);
+      }
+      if (!signal.aborted) {
+        session.since = null;
+        setThread(threadId, { status: 'done' });
+      }
+    } catch (err) {
+      if (err instanceof CodexTeardownError) session.teardownError = err;
+      if (signal.aborted) throw err;
+      session.since = null;
+      savePartial(threadId, session);
+      cutShort(threadId, () => note('error', `${err instanceof Error ? err.message : String(err)}${dropped(session)}`));
+      setThread(threadId, { status: 'failed' });
+    } finally {
+      for (const resolve of session.asks.values()) resolve(null);
+      session.asks.clear();
+      if (!signal.aborted && !session.teardownError) codexSessions.delete(threadId);
+    }
+  }
+
+  function dropped(session: CodexSession) {
+    const count = session.input.length;
+    return count
+      ? ` ${count} queued ${count === 1 ? 'message was' : 'messages were'} not sent. Send again to continue.`
+      : '';
+  }
+
+  function sendCodex(threadId: string, message: NewMessage) {
+    const current = codexSessions.get(threadId);
+    if (current) {
+      current.input.push(message);
+      setThread(threadId, {});
+      return;
+    }
+    if (!codex) {
+      addItem(threadId, note('error', 'Codex is not configured on this server.'));
+      setThread(threadId, { status: 'failed' });
+      return;
+    }
+    const session: CodexSession = {
+      input: [message],
+      abort: new AbortController(),
+      run: Promise.resolve(),
+      live: new Map(),
+      asks: new Map(),
+      since: Date.now(),
+    };
+    codexSessions.set(threadId, session);
+    setThread(threadId, { status: 'working' });
+    session.run = runCodex(threadId, session, codex);
+  }
+
+  async function stopCodex(threadId: string, session: CodexSession, showNotice: boolean) {
+    const { signal } = session.abort;
+    if (session.teardownError) throw session.teardownError;
+    if (signal.aborted) return session.run;
+    session.abort.abort();
+    for (const resolve of session.asks.values()) resolve(null);
+    session.asks.clear();
+    try {
+      await session.run;
+    } catch (err) {
+      session.since = null;
+      savePartial(threadId, session);
+      cutShort(threadId, () => note('error', err instanceof Error ? err.message : String(err)));
+      setThread(threadId, { status: 'failed' });
+      throw err;
+    }
+    codexSessions.delete(threadId);
+    if (!showNotice) return;
+    savePartial(threadId, session);
+    cutShort(threadId, () => note('notice', `Stopped.${dropped(session)}`));
+    setThread(threadId, { status: 'done' });
+  }
+
   // Asks Claude itself, so the list follows Claude's own rules: which folders skills come from, which one wins
   // when two share a name, and which are for Claude only. The process is never sent a message.
   async function ask(folder: string): Promise<Command[]> {
@@ -445,13 +649,16 @@ export function createRunner(
 
   // Threads that were in the middle of something when the server last stopped. Claude waiting for an answer
   // counts: nobody can give it any more.
-  for (const { id, status } of db.select(threadCols).from(threads).where(ne(threads.status, 'done')).all()) {
+  for (const { id, status, agent } of db.select(threadCols).from(threads).where(ne(threads.status, 'done')).all()) {
     const interrupted = status !== 'failed';
     cutShort(
       id,
       (wasOpen) =>
         (interrupted || wasOpen) &&
-        note('error', 'The server restarted while Claude was busy. Send a message to continue.'),
+        note(
+          'error',
+          `The server restarted while ${agent === 'codex' ? 'Codex' : 'Claude'} was busy. Send a message to continue.`,
+        ),
     );
     if (interrupted) setThread(id, { status: 'failed' });
   }
@@ -477,6 +684,11 @@ export function createRunner(
     // Saves the user's message and hands it to Claude. If Claude is busy, it picks the message up when it can.
     send(threadId: string, message: NewMessage, userId: string) {
       const { text, images: imageIds, files: fileIds, model, effort, context, fast, access } = message;
+      const { agent, people } = db
+        .select({ agent: threads.agent, people: threads.people })
+        .from(threads)
+        .where(eq(threads.id, threadId))
+        .get()!;
       const item = {
         id: randomUUID(),
         kind: 'message',
@@ -487,8 +699,12 @@ export function createRunner(
         files: fileIds,
       } as const;
       addItem(threadId, { ...item, at: nextAt() });
-      const { people } = db.select({ people: threads.people }).from(threads).where(eq(threads.id, threadId)).get()!;
       if (!people.includes(userId)) people.push(userId);
+      if (agent === 'codex') {
+        setThread(threadId, { people }, false);
+        sendCodex(threadId, message);
+        return;
+      }
       db.update(threads).set({ model, effort, context, fast, access, people }).where(eq(threads.id, threadId)).run();
       try {
         // The model, reasoning level, context window and fast mode are fixed when a process starts. A change
@@ -496,7 +712,7 @@ export function createRunner(
         // that one has nothing going on.
         const old = sessions.get(threadId);
         const changed = old && old.launch !== JSON.stringify(launchOptions(message, proxy));
-        if (changed && !old.busy && !old.tasks.length && !old.asks.size) close(threadId);
+        if (changed && !old.busy && !pending(old).length && !old.asks.size) close(threadId);
         const session = sessions.get(threadId) ?? start(threadId, message);
         session.access = access;
         session.busy = true;
@@ -533,9 +749,12 @@ export function createRunner(
     // did not work out: the thread keeps the name it has. Getting a name is not news.
     async name(threadId: string) {
       const said = loadItems(db, threadId)
-        .flatMap((item) => (item.kind === 'message' && !item.parent && item.text ? [item] : []))
-        .slice(0, TITLE_MESSAGES)
-        .map(({ by, text }) => ({ by, text }));
+        .flatMap((item) =>
+          item.kind === 'message' && item.by !== 'codex' && !item.parent && item.text
+            ? [{ by: item.by, text: item.text }]
+            : [],
+        )
+        .slice(0, TITLE_MESSAGES);
       if (!said.length) return null;
       const title = await inferTitle(query, said).catch((err) => void console.error('Could not name the thread:', err));
       if (title) setThread(threadId, { title }, false);
@@ -544,13 +763,17 @@ export function createRunner(
 
     // Hands the user's reply to the approval prompt or question that is waiting for it.
     answer(threadId: string, answer: Answer) {
+      const codexSession = codexSessions.get(threadId);
+      if (codexSession) return answerCodex(threadId, codexSession, answer.toolId, answer);
       const waiting = sessions.get(threadId)?.asks.get(answer.toolId);
       waiting?.(answer);
       return Boolean(waiting);
     },
 
-    // Stops whatever Claude is doing in this thread, background work included.
+    // Stops the agent, including Claude's background work or any queued Codex prompts.
     async stop(threadId: string) {
+      const codexSession = codexSessions.get(threadId);
+      if (codexSession) return stopCodex(threadId, codexSession, true);
       const session = detach(threadId);
       if (!session) return;
       cutShort(threadId, () => note('notice', 'Stopped.'));
@@ -563,10 +786,24 @@ export function createRunner(
       kill(session);
     },
 
-    // Ends the thread's Claude process at once, without a word in the thread: it is being deleted.
-    end: close,
+    // End work quietly before deleting a thread or shutting down the server.
+    end(threadId: string) {
+      const session = codexSessions.get(threadId);
+      if (session) return stopCodex(threadId, session, false);
+      close(threadId);
+    },
+    shutdown() {
+      codexClosing = true;
+      return Promise.allSettled([...codexSessions].map(([id, session]) => stopCodex(id, session, false)));
+    },
+    codexClosing: () => codexClosing,
+    codexStopReason(threadId: string) {
+      const session = codexSessions.get(threadId);
+      return session?.teardownError?.message ?? (session?.abort.signal.aborted ? 'Codex is still stopping.' : null);
+    },
 
-    // The bubbles Claude is writing right now.
-    live: (threadId: string) => sessions.get(threadId)?.translator.live() ?? [],
+    // The bubbles the agent is writing right now.
+    live: (threadId: string) =>
+      sessions.get(threadId)?.translator.live() ?? [...(codexSessions.get(threadId)?.live.values() ?? [])],
   };
 }

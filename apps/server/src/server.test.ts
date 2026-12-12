@@ -2,6 +2,7 @@ import {
   AUTOMATIONS_PATH,
   COMMANDS_PATH,
   GITHUB_PATH,
+  USAGE_PATH,
   HEALTH_PATH,
   LOGIN_PATH,
   LOGOUT_PATH,
@@ -34,6 +35,7 @@ import type {
   PermissionResult,
   SDKMessage,
   SDKUserMessage,
+  StopHookInput,
 } from '@anthropic-ai/claude-agent-sdk';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -58,16 +60,20 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, onTestFinished, tes
 import { WebSocket } from 'ws';
 import { FIRST_ADMIN } from './auth.ts';
 import { CHECK_MS } from './automations.ts';
+import { CODEX_DEFAULT_MODEL, CodexTeardownError, createCodexTurn, type CodexTurn } from './codex.ts';
+import * as gitModule from './git.ts';
 import { openDb, type Db } from './db.ts';
 import { createProxy, PROXY_DEFAULTS } from './proxy.ts';
 import type { QueryFn } from './runner.ts';
 import { automations, channels, chats, events, seen, session as sessions, shares, threads } from './schema.ts';
-import { startServer } from './server.ts';
+import { createApp, startServer, type Deps } from './server.ts';
+import { nextAt } from './translate.ts';
 
 // A line of a recording (see fixtures/record.ts): a real message from Claude, or a marker for what the
 // outside world did at that point.
 type Ask = { toolName: string; input: Record<string, unknown>; toolUseID: string; suggestions?: never };
-type Marker = { _user: true } | { _ask: Ask } | { _quiet: true } | { _crash: true };
+type Stop = { session_crons: StopHookInput['session_crons'] };
+type Marker = { _user: true } | { _ask: Ask } | { _quiet: true } | { _crash: true } | { _stop: Stop };
 type Line = SDKMessage | Marker;
 
 const recording = (name: string): Line[] =>
@@ -213,6 +219,15 @@ function fakeClaude(script: Line[], naming: Line[] = []) {
         } else if ('_crash' in line) {
           pos++;
           throw new Error('Claude crashed');
+        } else if ('_stop' in line) {
+          // Claude ends a turn by handing its Stop hooks what it still has scheduled.
+          const hook = { ...line._stop, hook_event_name: 'Stop' as const, stop_hook_active: false };
+          const stops = options.hooks?.Stop ?? [];
+          for (const callback of stops.flatMap((matcher) => matcher.hooks)) {
+            await callback({ ...hook, session_id: '', transcript_path: '', cwd: '' }, undefined, {
+              signal: abort.signal,
+            });
+          }
         } else if ('_quiet' in line) {
           await new Promise((resolve) => setImmediate(resolve));
         } else {
@@ -332,10 +347,10 @@ let sockets: WebSocket[];
 let gh = GH;
 
 // Starts (or restarts) the server with a Claude that plays `script`.
-async function serve(script: Line[], naming?: Line[]) {
-  server?.close();
+async function serve(script: Line[], naming?: Line[], codex: Pick<Deps, 'codexTurn'> = {}) {
+  await server?.close();
   claude = fakeClaude(script, naming);
-  server = await startServer(0, { db, query: claude.query, home, images, worktrees, secret: 'test', gh }); // 0 = any free port
+  server = await startServer(0, { db, query: claude.query, home, images, worktrees, secret: 'test', gh, ...codex }); // 0 = any free port
 }
 
 // The login cookie of whoever the test is acting as. Every request and every tab sends it, like a browser.
@@ -450,8 +465,8 @@ async function connect() {
     closed: new Promise<void>((resolve) => socket.once('close', () => resolve())),
     items,
     // Opens a thread and waits for everything in it so far.
-    async open(threadId: string) {
-      socket.send(JSON.stringify({ type: 'open', threadId }));
+    async open(threadId: string, from?: number) {
+      socket.send(JSON.stringify({ type: 'open', threadId, from }));
       await until('items', (e) => e.threadId === threadId);
     },
     // Waits until the thread next reports this status.
@@ -931,7 +946,7 @@ test('a tool card keeps what went in, what came out and how long it took', async
   await tab.status(thread.id, 'done');
   const write = tab.tool(thread.id, 'Write');
   expect(write.detail).toBe('/home/marcho/acocrew-sample-repo/notes.txt');
-  expect(JSON.parse(write.input)).toMatchObject({ content: 'hello from acocrew' });
+  expect(JSON.parse(write.input!)).toMatchObject({ content: 'hello from acocrew' });
   expect(write.output).toMatch(/^File created successfully/);
   expect(write.endAt).toBeGreaterThan(write.at);
 });
@@ -989,16 +1004,31 @@ test('changing the model while Claude is idle starts a new process that resumes 
 const SMALL = { CLAUDE_CODE_DISABLE_1M_CONTEXT: '1' };
 
 test.each([
-  ['Opus has both extras', OPUS, 'claude-opus-5-5[1m]', { fastMode: false, env: {} }],
-  ['200k switches the 1M window off', { ...OPUS, context: '200k' }, 'claude-opus-5-5', { fastMode: false, env: SMALL }],
-  ['fast mode is switched on', { ...OPUS, fast: true }, 'claude-opus-5-5[1m]', { fastMode: true, env: {} }],
+  ['Opus has both extras', OPUS, 'claude-opus-5-5[1m]', { fastMode: false, autoCompactEnabled: true, env: {} }],
+  [
+    '200k switches the 1M window off',
+    { ...OPUS, context: '200k' },
+    'claude-opus-5-5',
+    { fastMode: false, autoCompactEnabled: true, env: SMALL },
+  ],
+  [
+    'fast mode is switched on',
+    { ...OPUS, fast: true },
+    'claude-opus-5-5[1m]',
+    { fastMode: true, autoCompactEnabled: true, env: {} },
+  ],
   [
     'Sonnet has no fast mode',
     { ...OPUS, model: 'claude-sonnet-5-5', fast: true },
     'claude-sonnet-5-5[1m]',
-    { fastMode: false, env: {} },
+    { fastMode: false, autoCompactEnabled: true, env: {} },
   ],
-  ['Haiku has neither', { ...HAIKU, fast: true }, HAIKU.model, { fastMode: false, env: SMALL }],
+  [
+    'Haiku has neither',
+    { ...HAIKU, fast: true },
+    HAIKU.model,
+    { fastMode: false, autoCompactEnabled: true, env: SMALL },
+  ],
 ])('Claude is started with the context window and fast mode the model has: %s', async (_, settings, model, extras) => {
   const tab = await connect();
   const thread = await startThread('make notes', settings);
@@ -1043,7 +1073,7 @@ test('changing the context window or fast mode while Claude is idle starts a new
   expect(done).toMatchObject({ context: '200k', fast: true });
   expect(claude.closed()).toBe(1);
   expect(claude.calls[1]).toMatchObject({ model: 'claude-opus-5-5', resume: SESSION });
-  expect(claude.calls[1].settings).toEqual({ fastMode: true, env: SMALL });
+  expect(claude.calls[1].settings).toEqual({ fastMode: true, autoCompactEnabled: true, env: SMALL });
 });
 
 test('when Claude starts background work and ends its turn, the thread waits, and what Claude says when the work finishes shows up on its own', async () => {
@@ -1074,6 +1104,77 @@ test('when Claude starts background work and ends its turn, the thread waits, an
   ]);
   expect(tab.tool(thread.id, 'Bash').output).toMatch(/^Background command .* completed/);
   expect(claude.calls).toHaveLength(1);
+});
+
+test('a thread with a wakeup scheduled waits for it, however long, and Claude speaks up when it fires', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const script = recording('wakeup');
+  // The second `init` starts the turn the wakeup gives Claude.
+  const wakeup = script.filter((line) => 'type' in line && line.type === 'system' && line.subtype === 'init')[1];
+  await serve(script);
+  const fire = claude.pause((msg) => msg === wakeup);
+  const tab = await connect();
+  const thread = await startThread('wake up in a minute');
+  await tab.open(thread.id);
+
+  // The recording scheduled it for 02:58.
+  const waiting = await tab.status(thread.id, 'waiting');
+  expect(waiting.tasks).toEqual(['Wakes up at 02:58']);
+  vi.advanceTimersByTime(60 * 60_000);
+  expect(claude.closed()).toBe(0);
+
+  fire();
+  await tab.status(thread.id, 'working');
+  const done = await tab.status(thread.id, 'done');
+  expect(done.tasks).toEqual([]);
+  expect(tab.screen(thread.id).at(-1)).toBe('message: woke');
+  // Nothing is scheduled any more, so a quiet process is closed again.
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  expect(claude.closed()).toBe(1);
+});
+
+// Makes the last turn of a recording end in an API error instead. Claude runs no Stop hook after a failed turn.
+function failLastTurn(script: Line[]) {
+  const last = script.findLastIndex((line) => 'type' in line && line.type === 'result');
+  const result = script[last] as Extract<SDKMessage, { subtype: 'success' }>;
+  script.splice(last - 1, 2, { ...result, is_error: true, result: 'API Error: 529' });
+}
+
+test('when the turn a wakeup starts fails, the thread is not left waiting for a wakeup that already fired', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  // The same recording, but the wakeup's turn ends in an API error.
+  const script = recording('wakeup');
+  failLastTurn(script);
+  await serve(script);
+  const tab = await connect();
+  const thread = await startThread('wake up in a minute');
+
+  const failed = await tab.status(thread.id, 'failed');
+  expect(failed.tasks).toEqual([]);
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  expect(claude.closed()).toBe(1);
+});
+
+test('a repeating wakeup outlives a turn that fails', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  // The recording with a repeating schedule instead of a one-time one, and the turn it starts fails.
+  const script = recording('wakeup');
+  const stop = script.find((line) => '_stop' in line) as { _stop: Stop };
+  const [cron] = stop._stop.session_crons!;
+  stop._stop = { session_crons: [{ ...cron, schedule: '*/5 * * * *', recurring: true }] };
+  failLastTurn(script);
+  await serve(script);
+  const tab = await connect();
+  const thread = await startThread('check every five minutes');
+
+  await tab.open(thread.id);
+  await tab.shows(thread.id, (screen) => screen.some((line) => line.includes('529')));
+  expect(tab.events.findLast((e) => e.type === 'thread')!.thread).toMatchObject({
+    status: 'waiting',
+    tasks: ['Wakes up on a repeating schedule (*/5 * * * *)'],
+  });
+  vi.advanceTimersByTime(60 * 60_000);
+  expect(claude.closed()).toBe(0);
 });
 
 test("a subagent's card stays open while it works and lists what it did", async () => {
@@ -1123,6 +1224,132 @@ test('a subagent sent to the background keeps its card open after the turn ends,
   expect(screen[1]).toBe('Agent done');
   expect(screen.at(-1)).toMatch(/^message: The agent's report/);
   expect(tab.tool(thread.id, 'Agent').output).toMatch(/^The math.js file exports/);
+});
+
+// A long thread, shaped like the real ones: after the first turn Claude ran 250 tools, each saved when it started and
+// again when it finished, with big outputs. Every 50th is a subagent with two steps of its own. Early on it changed
+// its to-do list and sent a subagent to the background that is still at work.
+async function longThread() {
+  const tab = await connect();
+  const thread = await startThread('make notes');
+  await tab.open(thread.id);
+  await tab.status(thread.id, 'done');
+  const start = Date.now();
+  const tool = (id: string, n: number, parent?: string): Extract<Item, { kind: 'tool' }> => {
+    const output = `result ${id} `.repeat(1000);
+    const base = {
+      id,
+      kind: 'tool' as const,
+      name: parent ? 'Read' : 'Bash',
+      detail: `run ${id}`,
+      failed: false,
+      parent,
+    };
+    return {
+      ...base,
+      input: `{"command": "run ${id}"}`,
+      output,
+      done: true,
+      at: start + n * 10,
+      endAt: start + n * 10 + 5,
+    };
+  };
+  const log: Item[] = [
+    { id: 'todos', kind: 'todos', todos: [{ id: '1', subject: 'Look', status: 'pending' }], at: start },
+  ];
+  for (let n = 0; n < 250; n++) {
+    const done = tool(`tool-${n}`, n);
+    log.push({ ...done, output: '', done: false, endAt: undefined }, done);
+    if (n % 50 === 0) log.push(tool(`step-${n}-a`, n + 0.1, done.id), tool(`step-${n}-b`, n + 0.2, done.id));
+  }
+  const background = { ...tool('background', 2.5), name: 'Agent', output: '', done: false, endAt: undefined };
+  log.push(background);
+  db.insert(events)
+    .values(log.map((item) => ({ threadId: thread.id, item })))
+    .run();
+  return { tab, thread, start, background };
+}
+
+const page = async (thread: Thread, before: number) =>
+  (await (await ask(`/api/threads/${thread.id}/items?before=${before}`)).json()) as {
+    items: Item[];
+    from: number | null;
+  };
+
+test('a long thread opens with its last 100 rows, and the ones before come a page at a time', async () => {
+  const { tab, thread, start, background } = await longThread();
+  await tab.open(thread.id);
+  const opened = tab.events.findLast((e) => e.type === 'items') as Extract<ServerEvent, { type: 'items' }>;
+  const ids = (items: Item[]) => items.map((item) => item.id);
+  const rows = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => `tool-${from + i}`);
+
+  // The last 100 rows and the steps inside them. Also, wherever they are, the to-do list and what is still going on.
+  expect(opened.from).toBe(start + 1500);
+  expect(ids(opened.items.filter((item) => !item.parent && item.at >= opened.from!))).toEqual(rows(150, 250));
+  expect(ids(opened.items.filter((item) => item.parent))).toEqual([
+    'step-150-a',
+    'step-150-b',
+    'step-200-a',
+    'step-200-b',
+  ]);
+  expect(opened.items.find((item) => item.id === 'todos')).toBeDefined();
+  // A finished card comes without what went in and out: that is most of a thread, and only shows on a card someone
+  // opens. What is still going on comes whole.
+  expect(opened.items.find((item) => item.id === 'tool-249')).toEqual({
+    id: 'tool-249',
+    kind: 'tool',
+    name: 'Bash',
+    detail: 'run tool-249',
+    done: true,
+    failed: false,
+    at: start + 2490,
+    endAt: start + 2495,
+  });
+  expect(opened.items.find((item) => item.id === 'background')).toEqual(background);
+  expect(JSON.stringify(opened).length).toBeLessThan(50_000);
+
+  const second = await page(thread, opened.from!);
+  expect(second.from).toBe(start + 500);
+  const withSteps = (n: number) => [`tool-${n}`, `step-${n}-a`, `step-${n}-b`];
+  expect(ids(second.items)).toEqual([...withSteps(50), ...rows(51, 100), ...withSteps(100), ...rows(101, 150)]);
+  expect(second.items[0]).not.toHaveProperty('output');
+
+  // The last page reaches the start of the thread, which the first turn is part of.
+  const last = await page(thread, second.from!);
+  expect(last.from).toBeNull();
+  expect(ids(last.items).filter((id) => id.startsWith('tool-'))).toEqual(rows(0, 50));
+  expect(last.items[0]).toMatchObject({ kind: 'message', text: 'make notes' });
+
+  // After a reconnect the browser opens the thread again, from as far back as it had it. 0 is all of it.
+  const again = async (from: number) => {
+    await tab.open(thread.id, from);
+    return tab.events.findLast((e) => e.type === 'items') as Extract<ServerEvent, { type: 'items' }>;
+  };
+  const back = await again(second.from!);
+  expect(back.from).toBe(second.from);
+  expect(ids(back.items.filter((item) => !item.parent && item.at >= back.from!))).toEqual(rows(50, 250));
+  const whole = await again(0);
+  expect(whole.from).toBeNull();
+  // The to-do list and the background card came with the opening and with the last page.
+  expect(whole.items).toHaveLength(opened.items.length + second.items.length + last.items.length - 2);
+});
+
+test('opening a card gets what went in and out of it, for people who see the thread only', async () => {
+  const { thread } = await longThread();
+  const res = await ask(`/api/threads/${thread.id}/items/tool-7`);
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({
+    id: 'tool-7',
+    input: '{"command": "run tool-7"}',
+    output: expect.stringMatching(/^result tool-7 /),
+  });
+  expect((await ask(`/api/threads/${thread.id}/items/nothing`)).status).toBe(404);
+
+  const jordan = await teammate('jordan');
+  await as(jordan.cookie, async () => {
+    expect((await ask(`/api/threads/${thread.id}/items/tool-7`)).status).toBe(404);
+    expect((await ask(`/api/threads/${thread.id}/items?before=${Date.now()}`)).status).toBe(404);
+  });
 });
 
 test('with "Ask first", Claude waits for a yes before changing things, but reads without asking', async () => {
@@ -1555,6 +1782,47 @@ test('only png, jpeg, gif and webp up to 10MB are taken, and a message can only 
   expect((await say(thread, '', HAIKU)).status).toBe(400);
 });
 
+test('a message can show images, pages and drawings from anywhere, but not attachments or files of other kinds', async () => {
+  const thread = await startThread('make a chart');
+  const shown = (path: unknown) => ask(`/api/threads/${thread.id}/shown?path=${encodeURIComponent(String(path))}`);
+  mkdirSync(join(shop, 'out'), { recursive: true });
+  writeFileSync(join(shop, 'out', 'chart.png'), PNG);
+  writeFileSync(join(shop, 'out', 'page.html'), '<script>document.cookie</script>');
+  writeFileSync(join(shop, 'out', 'flow.excalidraw'), '{"elements":[]}');
+  writeFileSync(join(shop, 'out', 'notes.txt'), 'not shown');
+  writeFileSync(join(home, 'elsewhere.png'), PNG);
+  symlinkSync(join(home, 'elsewhere.png'), join(shop, 'out', 'link.png'));
+  // A link named like an image, to a file that is not one (the database, say).
+  symlinkSync(join(shop, 'out', 'notes.txt'), join(shop, 'out', 'sneaky.png'));
+  // An image someone attached, maybe in a thread not everyone may see.
+  const attachment = join(images, await uploaded());
+  symlinkSync(attachment, join(shop, 'out', 'attached.png'));
+
+  const png = await shown('out/chart.png');
+  expect(png.headers.get('content-type')).toBe('image/png');
+  expect(png.headers.get('x-content-type-options')).toBe('nosniff');
+  expect(Buffer.from(await png.arrayBuffer())).toEqual(PNG);
+  // A page runs scripts, but in a sandbox with its own origin, so it never gets the login cookie.
+  const page = await shown('out/page.html');
+  expect(page.headers.get('content-type')).toMatch(/^text\/html/);
+  expect(page.headers.get('content-security-policy')).toMatch(/^sandbox allow-scripts/);
+  expect(page.headers.get('content-security-policy')).not.toMatch(/same-origin/);
+  expect((await shown('out/flow.excalidraw')).headers.get('content-type')).toBe('application/json');
+  // Outside the thread folder: by its full path, by going up, and through a link.
+  for (const path of [join(home, 'elsewhere.png'), '../../elsewhere.png', 'out/link.png']) {
+    const res = await shown(path);
+    expect(res.status, path).toBe(200);
+    expect(Buffer.from(await res.arrayBuffer())).toEqual(PNG);
+  }
+
+  for (const path of ['out/notes.txt', 'out/sneaky.png', attachment, 'out/attached.png', 'out', 'out/gone.png', '']) {
+    expect((await shown(path)).status, path).toBe(404);
+  }
+  // A thread someone else may not see shows them nothing.
+  const jordan = await teammate('jordan');
+  expect((await as(jordan.cookie, () => shown('out/chart.png'))).status).toBe(404);
+});
+
 // A real zip, made with `zip -X` from two small files (notes.txt and stock.csv).
 const ZIP = readFileSync(new URL('./fixtures/notes.zip', import.meta.url));
 const sendFile = (body: Uint8Array, name: string) =>
@@ -1712,6 +1980,7 @@ test('nothing is given out without a login', async () => {
       ask(PROXY_PATH),
       post(PROXY_PATH, { url: proxyUrl, background: 'x', key: 'stolen' }),
       ask(MODELS_PATH),
+      ask(USAGE_PATH),
       post('/api/auth/sign-up/email', { email: 'a@b.co', name: 'Sneaky', password: 'sneaky password' }),
     ]);
 
@@ -1850,6 +2119,8 @@ test('an admin makes an account, and its owner picks a password of their own on 
     expect((await post(path, { username: 'sam', admin: true })).status, path).toBe(403);
   }
   expect((await post(`${USERS_PATH}/${tab.hello.people[0].id}/password`, {})).status).toBe(403);
+  // Nor see what the machine spent: its logs are of everyone's work.
+  expect((await ask(USAGE_PATH)).status).toBe(403);
   expect((await connect()).hello.people.map((person) => person.username)).toEqual(['admin', 'jordan.lee', 'robin']);
 });
 
@@ -2805,6 +3076,489 @@ test("the model picker offers Claude's models and then the proxy's, and only Cla
   expect((await proxySettings(await ask(PROXY_PATH))).error).toBe('Nothing answers at http://127.0.0.1:1.');
 });
 
+const CODEX_MESSAGE = { ...HAIKU, model: CODEX_DEFAULT_MODEL, context: '200k', effort: 'medium', access: 'ask' };
+const CODEX_START = { ...CODEX_MESSAGE, agent: 'codex' };
+const CODEX_SESSION = '8eca93b4-0ee0-4fd1-9517-27f87c92347f';
+
+function codexFixture() {
+  const approvals: (Answer | null)[] = [];
+  const turn = vi.fn<CodexTurn>(async ({ access, sessionId, text, onSession, onApproval, onItem, signal }) => {
+    if (!sessionId) onSession(CODEX_SESSION);
+    if (!sessionId && access === 'ask') {
+      const item = {
+        id: 'codex-approval',
+        at: nextAt(),
+        kind: 'tool',
+        name: 'Approve command',
+        detail: 'printf hello',
+        done: false,
+        failed: false,
+        ask: 'pending',
+      } as const;
+      const decision = await onApproval(item);
+      approvals.push(decision);
+      if (!signal.aborted) {
+        const approved = decision?.decision === 'approve';
+        onItem(
+          { ...item, done: true, endAt: nextAt(), failed: !approved, ask: approved ? 'approved' : 'declined' },
+          true,
+        );
+      }
+    }
+    if (signal.aborted) return 'interrupted';
+    onItem({ id: `codex-${text}`, at: nextAt(), kind: 'message', by: 'codex', text: `Codex: ${text}` }, true);
+    return 'completed';
+  });
+  return { approvals, turn };
+}
+
+test('offers the Codex default when the CLI is available, separately from the Claude model list', async () => {
+  const models = (query = '') => ask(`${MODELS_PATH}${query}`).then((res) => res.json()) as Promise<Model[]>;
+  const channel = await addChannel();
+  const create = (settings: object) =>
+    post('/api/threads', {
+      channelId: channel.id,
+      text: 'hello',
+      path: channel.path,
+      ...settings,
+    });
+  const available = await models();
+  expect(await models('?agent=codex')).toEqual([]);
+  expect((await create(CODEX_START)).status).toBe(400);
+  const { turn } = codexFixture();
+  await serve(TWO_TURNS, undefined, { codexTurn: turn });
+  expect(await models()).toEqual(available);
+  const before = proxyAsked.length;
+  expect(await models('?agent=codex')).toEqual([
+    {
+      id: CODEX_DEFAULT_MODEL,
+      name: 'Codex default',
+      hint: 'Uses the model configured in Codex',
+      bigContext: false,
+      fast: false,
+      efforts: ['low', 'medium', 'high', 'xhigh'],
+      window: null,
+    },
+  ]);
+  const image = await uploaded();
+  const file = await sent();
+  for (const settings of [
+    { agent: 'other' },
+    { model: HAIKU.model },
+    { context: '1m' },
+    { fast: true },
+    { effort: 'max' },
+    { images: [image] },
+    { files: [file] },
+  ])
+    expect((await create({ ...CODEX_START, ...settings })).status, JSON.stringify(settings)).toBe(400);
+  expect(allThreads()).toEqual([]);
+  expect(turn).not.toHaveBeenCalled();
+  expect(proxyAsked).toHaveLength(before);
+  expect(((await create(HAIKU).then((res) => res.json())) as Thread).agent).toBe('claude');
+});
+
+test('Codex creates, asks permission across WebSocket reconnect, and resumes after a server restart', async () => {
+  const { turn, approvals } = codexFixture();
+  const config = { codexTurn: turn };
+  await serve([], NAMING, config);
+  const tab = await connect();
+  const before = proxyAsked.length;
+  const thread = await startThread('first prompt', CODEX_START);
+  expect(thread).toMatchObject({ ...CODEX_START, title: 'first prompt' });
+  expect((await tab.until('thread', ({ thread: row }) => row.id === thread.id)).thread.agent).toBe('codex');
+  await tab.open(thread.id);
+  await tab.shows(thread.id, (screen) => screen.includes('Approve command asking'));
+  const reconnect = await connect();
+  expect(reconnect.hello.threads).toContainEqual(expect.objectContaining({ id: thread.id, agent: 'codex' }));
+  await reconnect.open(thread.id);
+  expect(reconnect.screen(thread.id)).toContain('Approve command asking');
+  expect(await (await commands(`thread=${thread.id}`)).json()).toEqual([]);
+  expect((await retitle(thread)).status).toBe(400);
+  expect((await rename(thread, 'By hand')).status).toBe(200);
+  for (const notSupported of [{ decision: 'always' }, { decision: 'approve', answers: { a: 'b' } }] as const)
+    expect((await answer(thread, { toolId: 'codex-approval', ...notSupported })).status).toBe(400);
+  expect(approvals).toHaveLength(0);
+  const allow = { toolId: 'codex-approval', decision: 'approve' } as const;
+  expect((await answer(thread, allow)).status).toBe(200);
+  await reconnect.status(thread.id, 'done');
+  expect(approvals).toEqual([allow]);
+  expect(reconnect.tool(thread.id, 'Approve command')).toMatchObject({ ask: 'approved', done: true });
+  expect(reconnect.items(thread.id)).toContainEqual(
+    expect.objectContaining({ by: 'codex', text: 'Codex: first prompt' }),
+  );
+  expect(turn).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      cwd: shop,
+      text: 'first prompt',
+      model: CODEX_DEFAULT_MODEL,
+      access: 'ask',
+      effort: 'medium',
+    }),
+  );
+  expect(claude.calls).toEqual([]);
+
+  // A fresh app has only the database to recover the Codex session and its saved items from.
+  db = openDb(db.$client.serialize());
+  await serve([], NAMING, config);
+  const after = await connect();
+  expect(after.hello.threads).toContainEqual(
+    expect.objectContaining({ id: thread.id, agent: 'codex', title: 'By hand' }),
+  );
+  await after.open(thread.id);
+  expect(after.items(thread.id)).toContainEqual(expect.objectContaining({ by: 'codex', text: 'Codex: first prompt' }));
+  const image = await uploaded();
+  for (const settings of [
+    { agent: 'claude' },
+    { model: 'other' },
+    { context: '1m' },
+    { fast: true },
+    { effort: 'high' },
+    { access: 'full' },
+    { images: [image] },
+  ])
+    expect((await say(thread, 'rejected', { ...CODEX_MESSAGE, ...settings })).status, JSON.stringify(settings)).toBe(
+      400,
+    );
+  expect(turn).toHaveBeenCalledTimes(1);
+  expect(after.screen(thread.id)).not.toContain('message: rejected');
+  expect((await say(thread, 'second prompt', CODEX_MESSAGE)).status).toBe(200);
+  await after.status(thread.id, 'done');
+  expect(turn).toHaveBeenNthCalledWith(2, expect.objectContaining({ sessionId: CODEX_SESSION, text: 'second prompt' }));
+  expect(after.items(thread.id)).toContainEqual(expect.objectContaining({ by: 'codex', text: 'Codex: second prompt' }));
+  expect(claude.calls).toEqual([]);
+  expect(proxyAsked).toHaveLength(before);
+});
+
+test('opening an active Codex thread returns the latest version of each live item once', async () => {
+  const turn: CodexTurn = async ({ onItem, signal }) => {
+    const message = { id: 'stream', at: nextAt(), kind: 'message', by: 'codex' } as const;
+    const tool = {
+      id: 'command',
+      at: nextAt(),
+      kind: 'tool',
+      name: 'Command',
+      detail: 'printf hello',
+      done: false,
+      failed: false,
+    } as const;
+    onItem({ ...message, text: 'Hello' }, false);
+    onItem(tool, false);
+    onItem({ ...tool, output: 'hello' }, false);
+    onItem({ ...message, text: 'Hello there' }, false);
+    await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+    return 'interrupted';
+  };
+  await serve([], undefined, { codexTurn: turn });
+  const tab = await connect();
+  const thread = await startThread('hello', CODEX_START);
+  await tab.open(thread.id);
+  expect(tab.items(thread.id).filter((item) => item.id === 'command')).toEqual([
+    expect.objectContaining({ output: 'hello' }),
+  ]);
+  expect(tab.items(thread.id)).toContainEqual(expect.objectContaining({ id: 'stream', text: 'Hello there' }));
+  expect((await post(`/api/threads/${thread.id}/stop`)).status).toBe(200);
+});
+
+test('revoking a share while its Codex approval arrives cannot authorize the command', async () => {
+  const jordan = await teammate('jordan');
+  const channel = await addChannel();
+  const { turn, approvals } = codexFixture();
+  const { app, close } = await createApp({
+    db,
+    query: claude.query,
+    home,
+    images,
+    worktrees,
+    secret: 'test',
+    codexTurn: turn,
+  });
+  onTestFinished(async () => {
+    await close();
+  });
+  const headers = { ...browser(), host: new URL(url('')).host };
+  const send = (path: string, body: unknown) =>
+    app.request(url(path), { method: 'POST', headers, body: JSON.stringify(body) });
+  const thread = (await (
+    await send('/api/threads', {
+      ...CODEX_START,
+      channelId: channel.id,
+      path: channel.path,
+      text: 'approval test',
+      visibility: 'private',
+    })
+  ).json()) as Thread;
+  const path = `/api/threads/${thread.id}`;
+  expect((await send(`${path}/shares`, { userId: jordan.id, shared: true })).status).toBe(200);
+  const answer = JSON.stringify({ toolId: 'codex-approval', decision: 'approve' });
+  let startReading!: () => void;
+  const reading = new Promise<void>((resolve) => (startReading = resolve));
+  let sendBody!: () => void;
+  const body = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        sendBody = () => {
+          controller.enqueue(new TextEncoder().encode(answer));
+          controller.close();
+        };
+      },
+      pull: startReading,
+    },
+    { highWaterMark: 0 },
+  );
+  const init = { method: 'POST', headers: { ...headers, cookie: jordan.cookie }, duplex: 'half' as const, body };
+  const request = app.fetch(new Request(url(`${path}/answers`), init));
+  await reading;
+  expect((await send(`${path}/shares`, { userId: jordan.id, shared: false })).status).toBe(200);
+  sendBody();
+  expect((await request).status).toBe(404);
+  expect(approvals).toEqual([]);
+});
+
+test('a request withdrawn by Codex closes its approval and rejects stale browser answers', async () => {
+  let withdraw!: () => void;
+  const withdrawn = new Promise<void>((resolve) => (withdraw = resolve));
+  onTestFinished(withdraw);
+  const turn: CodexTurn = async ({ onApproval, onItem }) => {
+    const item = {
+      id: 'codex-withdrawn',
+      at: nextAt(),
+      kind: 'tool',
+      name: 'Approve command',
+      detail: 'printf hello',
+      done: false,
+      failed: false,
+      ask: 'pending',
+    } as const;
+    const waiting = onApproval(item);
+    await withdrawn;
+    onItem({ ...item, done: true, failed: true, ask: 'declined' }, true);
+    expect(await waiting).toBeNull();
+    return 'completed';
+  };
+  await serve([], undefined, { codexTurn: turn });
+  const tab = await connect();
+  const thread = await startThread('first prompt', CODEX_START);
+  await tab.status(thread.id, 'needs');
+  withdraw();
+  await tab.status(thread.id, 'done');
+  await tab.open(thread.id);
+  expect(tab.items(thread.id)).toContainEqual(expect.objectContaining({ id: 'codex-withdrawn', ask: 'declined' }));
+  expect((await answer(thread, { toolId: 'codex-withdrawn', decision: 'approve' })).status).toBe(409);
+});
+
+test('Codex permission prompts expire after a restart, but the next prompt still resumes the session', async () => {
+  const { turn, approvals } = codexFixture();
+  const config = { codexTurn: turn };
+  await serve([], undefined, config);
+  const tab = await connect();
+  const thread = await startThread('first prompt', CODEX_START);
+  await tab.status(thread.id, 'needs');
+
+  // Keep the database as it was at the time of the crash, without a graceful shutdown.
+  db = openDb(db.$client.serialize());
+  await serve([], undefined, config);
+  const after = await connect();
+  expect(after.hello.threads).toContainEqual(
+    expect.objectContaining({ id: thread.id, status: 'failed', agent: 'codex' }),
+  );
+  await after.open(thread.id);
+  expect(after.screen(thread.id)).toEqual([
+    'message: first prompt',
+    'Approve command failed',
+    'error: The server restarted while Codex was busy. Send a message to continue.',
+  ]);
+  expect(approvals).toEqual([null]);
+  expect((await answer(thread, { toolId: 'codex-approval', decision: 'approve' })).status).toBe(409);
+  expect((await say(thread, 'continue', CODEX_MESSAGE)).status).toBe(200);
+  await after.status(thread.id, 'done');
+  expect(turn).toHaveBeenNthCalledWith(2, expect.objectContaining({ sessionId: CODEX_SESSION, text: 'continue' }));
+});
+
+test.each([CODEX_DEFAULT_MODEL, 'gpt-5.4'])('Codex recovers an unwritten session with model %s', async (model) => {
+  const cwd = makeRepo(join(home, 'code', `codex-first-turn-crash-${model}`));
+  writeFileSync(join(cwd, 'scenario'), 'normal');
+  const codexHome = join(cwd, 'codex-home');
+  mkdirSync(codexHome);
+  vi.stubEnv('CODEX_HOME', codexHome);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const pendingRollout = join(codexHome, `${CODEX_SESSION}.jsonl`);
+  const turn: CodexTurn = async ({ onSession, signal }) => {
+    onSession(CODEX_SESSION, pendingRollout);
+    await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+    return 'interrupted';
+  };
+  await serve([], undefined, { codexTurn: turn });
+  const thread = await startThread('first prompt', {
+    ...CODEX_START,
+    path: cwd,
+    channelId: (await addChannel(cwd)).id,
+  });
+  const saved = () => db.select().from(threads).where(eq(threads.id, thread.id)).get();
+  await vi.waitFor(() =>
+    expect(saved()).toMatchObject({ sessionId: CODEX_SESSION, codexPendingRollout: pendingRollout }),
+  );
+
+  // A thread created before the local default was offered already has an explicit model in SQLite.
+  db.update(threads).set({ model }).where(eq(threads.id, thread.id)).run();
+  // Copy SQLite before graceful shutdown can change it, then use the real adapter with the stand-in App Server.
+  db = openDb(db.$client.serialize());
+  const binary = fileURLToPath(new URL('./codex.fake.mjs', import.meta.url));
+  await serve([], undefined, { codexTurn: createCodexTurn(binary) });
+  const after = await connect();
+  expect((await say(thread, 'continue', { ...CODEX_MESSAGE, model })).status).toBe(200);
+  await after.status(thread.id, 'done');
+  expect(saved()).toMatchObject({ codexPendingRollout: null });
+  expect(saved()?.sessionId).not.toBe(CODEX_SESSION);
+  const wire = readFileSync(join(cwd, 'wire.jsonl'), 'utf8');
+  expect(wire).toContain('"method":"thread/start"');
+  if (model === CODEX_DEFAULT_MODEL) expect(wire).not.toContain('"model":');
+  else expect(wire).toContain(`"model":"${model}"`);
+  expect(wire).not.toContain('"method":"thread/resume"');
+  expect(wire).toContain('"text":"continue"');
+  expect(wire).not.toContain('"text":"first prompt"');
+});
+
+test.each([false, true])(
+  'a failed Codex teardown blocks Stop and Delete (failure already reported: %s)',
+  async (failed) => {
+    const turn: CodexTurn = async ({ signal }) => {
+      if (!failed)
+        await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+      throw new CodexTeardownError('Could not confirm that Codex and its commands stopped.');
+    };
+    await serve([], undefined, { codexTurn: turn });
+    const tab = await connect();
+    const thread = await startThread('first prompt', CODEX_START);
+    if (failed) await tab.status(thread.id, 'failed');
+    const stop = await post(`/api/threads/${thread.id}/stop`);
+    expect(stop.status).toBe(500);
+    expect(await stop.json()).toEqual({ error: 'Could not confirm that Codex and its commands stopped.' });
+    if (!failed) await tab.status(thread.id, 'failed');
+    expect((await say(thread, 'not sent', CODEX_MESSAGE)).status).toBe(409);
+    expect((await post(`/api/threads/${thread.id}/delete`)).status).toBe(500);
+    expect(allThreads().map((row) => row.id)).toEqual([thread.id]);
+  },
+);
+
+test.each(['browser', 'MCP'])('shutdown waits for a Codex start from %s to roll back its worktree', async (source) => {
+  const channel = await addChannel();
+  const { turn } = codexFixture();
+  const { app, close } = await createApp({
+    db,
+    query: claude.query,
+    home,
+    images,
+    worktrees,
+    secret: 'test',
+    codexTurn: turn,
+  });
+  const initial = await gitModule.listPlaces(channel.path);
+  const from = initial.worktrees[0].branch;
+  const headers = { ...browser(), host: new URL(url('')).host };
+  const request = async (settings: object = { ...CODEX_START, from }) =>
+    app.request(url('/api/threads'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ channelId: channel.id, text: 'first prompt', ...settings }),
+    });
+  let tools: Awaited<ReturnType<typeof acocrewTools>> | undefined;
+  if (source === 'MCP') {
+    expect((await request({ ...HAIKU, path: channel.path })).ok).toBe(true);
+    tools = await acocrewTools();
+  }
+  const before = allThreads().map((thread) => thread.id);
+  let placed!: () => void;
+  let release!: () => void;
+  const made = new Promise<void>((resolve) => {
+    placed = resolve;
+  });
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const add = gitModule.addWorktree;
+  const git = vi.spyOn(gitModule, 'addWorktree').mockImplementationOnce(async (...args) => {
+    await add(...args);
+    placed();
+    await waiting;
+  });
+  onTestFinished(async () => {
+    release();
+    git.mockRestore();
+    await close();
+  });
+  const launch = async (): Promise<{ error?: string; status?: number }> => {
+    if (tools) return tools.call('start_thread', { agent: 'codex', text: 'first prompt', from });
+    const res = await request();
+    const { error } = (await res.json()) as { error?: string };
+    return { error, status: res.status };
+  };
+  const refusal = {
+    error: 'The server is shutting down. Try again after it restarts.',
+    ...(tools ? {} : { status: 503 }),
+  };
+  const response = launch();
+  await Promise.race([
+    made,
+    response.then((result) => {
+      throw new Error(JSON.stringify(result));
+    }),
+  ]);
+  const pending = (await gitModule.listPlaces(channel.path)).worktrees.find(
+    ({ path }) => !initial.worktrees.some((worktree) => worktree.path === path),
+  );
+  expect(pending).toBeDefined();
+  const choices = await app.request(url(`/api/channels/${channel.id}/places`), { headers });
+  expect(((await choices.json()) as Places).worktrees).toEqual(initial.worktrees);
+  expect((await request({ ...HAIKU, path: pending!.path })).status).toBe(400);
+  expect((await request({ ...CODEX_START, path: pending!.path })).status).toBe(400);
+
+  let drained = false;
+  const closing = close().then(() => {
+    drained = true;
+  });
+  expect(await launch()).toEqual(refusal);
+  expect(drained).toBe(false);
+  release();
+  await closing;
+  expect(await response).toEqual(refusal);
+  expect(allThreads().map((thread) => thread.id)).toEqual(before);
+  expect(turn).not.toHaveBeenCalled();
+  expect(await gitModule.listPlaces(channel.path)).toEqual(initial);
+});
+
+test.each(['stop', 'delete'])('Codex %s rejects replies until the running turn ends', async (action) => {
+  let abort!: () => void;
+  let finish!: () => void;
+  const aborted = new Promise<void>((resolve) => (abort = resolve));
+  const finished = new Promise<void>((resolve) => (finish = resolve));
+  onTestFinished(finish);
+  const turn = vi.fn<CodexTurn>(async ({ signal }) => {
+    signal.addEventListener('abort', abort, { once: true });
+    await finished;
+    return 'interrupted';
+  });
+  await serve([], undefined, { codexTurn: turn });
+  const tab = await connect();
+  const thread = await startThread('first prompt', CODEX_START);
+  const res = post(`/api/threads/${thread.id}/${action}`);
+  await aborted;
+  expect(allThreads().map((row) => row.id)).toEqual([thread.id]);
+  expect((await say(thread, 'not sent', CODEX_MESSAGE)).status).toBe(409);
+  finish();
+  expect((await res).status).toBe(200);
+  expect(turn).toHaveBeenCalledTimes(1);
+  if (action === 'delete') {
+    expect(allThreads()).toEqual([]);
+  } else {
+    await tab.status(thread.id, 'done');
+    await tab.open(thread.id);
+    expect(tab.screen(thread.id)).toEqual(['message: first prompt', 'notice: Stopped.']);
+  }
+});
+
 test('a thread on a proxy model runs Claude pointed at the proxy, signed in with its key', async () => {
   const tab = await connect();
   const thread = await startThread('make notes', DEEPSEEK);
@@ -2815,6 +3569,7 @@ test('a thread on a proxy model runs Claude pointed at the proxy, signed in with
   // Every one of Claude Code's model slots is filled, so nothing it does on its own goes to Anthropic.
   expect(call.settings).toEqual({
     fastMode: false,
+    autoCompactEnabled: true,
     env: {
       CLAUDE_CODE_DISABLE_1M_CONTEXT: '1',
       ANTHROPIC_BASE_URL: proxyUrl,
@@ -2837,7 +3592,7 @@ test("a Claude thread keeps the machine's own Claude login and settings, and nev
   await tab.status(thread.id, 'done');
   expect(proxyAsked.length).toBe(asked);
   expect(claude.calls[0].env).toBeUndefined();
-  expect(claude.calls[0].settings).toEqual({ fastMode: false, env: {} });
+  expect(claude.calls[0].settings).toEqual({ fastMode: false, autoCompactEnabled: true, env: {} });
 });
 
 test('a model neither Claude nor the proxy has is turned down', async () => {
@@ -2861,7 +3616,32 @@ test('an idle thread can go from a proxy model to Claude and back, in the same c
   await tab.status(thread.id, 'done');
   expect(claude.closed()).toBe(1);
   expect(claude.calls[1]).toMatchObject({ model: 'claude-opus-5-5[1m]', resume: SESSION, env: undefined });
-  expect(claude.calls[1].settings).toEqual({ fastMode: false, env: {} });
+  expect(claude.calls[1].settings).toEqual({ fastMode: false, autoCompactEnabled: true, env: {} });
+});
+
+// A real conversation Claude Code kept: a turn on Opus, then two on DeepSeek through the proxy. DeepSeek's
+// thinking is not signed, and one block of it is a single space (taken from a thread that broke this way).
+// Anthropic turns the whole conversation down over that block, so Claude's models get it without unsigned thinking.
+test('going from a proxy model to Claude takes the thinking Anthropic did not sign out of the conversation', async () => {
+  const kept = fileURLToPath(new URL('./fixtures/proxy-thinking.jsonl', import.meta.url));
+  const file = join(process.env.CLAUDE_CONFIG_DIR!, 'projects', '-code-notes', `${SESSION}.jsonl`);
+  mkdirSync(join(file, '..'), { recursive: true });
+  copyFileSync(kept, file);
+  onTestFinished(() => rmSync(file));
+  const thinking = (path: string) =>
+    readFileSync(path, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .flatMap((line) => JSON.parse(line).message?.content ?? [])
+      .filter((block: { type: string }) => block.type === 'thinking');
+
+  const tab = await connect();
+  const thread = await startThread('make notes', DEEPSEEK);
+  await tab.status(thread.id, 'done');
+  await say(thread, 'what is in them?', OPUS);
+  await tab.status(thread.id, 'done');
+  expect(thinking(kept).filter((block) => !block.signature)).toHaveLength(6);
+  expect(thinking(file)).toEqual(thinking(kept).filter((block) => block.signature));
 });
 
 // A real conversation Claude Code kept: a turn on Opus, then two on DeepSeek through the proxy. DeepSeek's
@@ -3121,6 +3901,81 @@ test('asked for a thread in this worktree, Claude starts it in its own folder, a
   expect(await inRepo.call('start_thread', { text: 'more', worktree: 'this' })).toMatchObject({ path: null });
 });
 
+test('Codex threads accept direct messages only; MCP and automations default to Claude', async () => {
+  const { turn } = codexFixture();
+  await serve(TWO_TURNS, undefined, { codexTurn: turn });
+  const tab = await connect();
+  const claudeThread = await startThread('make notes');
+  await tab.status(claudeThread.id, 'done');
+  expect((await say(claudeThread, 'switch', CODEX_START)).status).toBe(400);
+  const codexThread = await startThread('hello', { ...CODEX_START, access: 'full' });
+  await tab.status(codexThread.id, 'done');
+  expect(turn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ access: 'full' }));
+  const tools = await acocrewTools();
+  expect(await tools.call('send_message', { id: codexThread.id, text: 'not direct' })).toEqual({
+    error: 'Send messages to Codex threads from the app.',
+  });
+  const child = await tools.call('start_thread', { text: 'another thread', worktree: 'this' });
+  expect((await tab.status(child.id, 'done')).agent).toBe('claude');
+  const automation = await automate();
+  const run = (await (await post(`${AUTOMATIONS_PATH}/${automation.id}/run`)).json()) as Thread;
+  expect(run.agent).toBe('claude');
+  expect(turn).toHaveBeenCalledTimes(1);
+});
+
+test('MCP can start a Codex thread with the caller’s sharing and access, and Codex resumes it', async () => {
+  const { turn, approvals } = codexFixture();
+  await serve(TWO_TURNS, undefined, { codexTurn: turn });
+  const jordan = await teammate('jordan', 'Jordan');
+  const tab = await connect();
+  const caller = await startThread('make notes', { ...HAIKU, access: 'ask' });
+  await tab.status(caller.id, 'done');
+  await post(`/api/threads/${caller.id}/shares`, { userId: jordan.id, shared: true });
+  const jordanTab = await as(jordan.cookie, connect);
+  const tools = await acocrewTools();
+  const made = await tools.call('start_thread', { agent: 'codex', text: 'check the notes', worktree: 'this' });
+  expect(made).toMatchObject({ id: expect.any(String), agent: 'codex', path: caller.path });
+  const child = await tab.status(made.id, 'needs');
+  expect(child).toMatchObject({
+    ...CODEX_START,
+    channelId: caller.channelId,
+    createdBy: caller.createdBy,
+    visibility: 'private',
+    shared: [jordan.id],
+  });
+  const heard = await jordanTab.until('thread', (event) => event.thread.id === child.id);
+  expect(heard.thread).toMatchObject({ agent: 'codex', shared: [jordan.id] });
+  expect(await answer(child, { toolId: 'codex-approval', decision: 'approve' })).toMatchObject({ status: 200 });
+  await tab.status(child.id, 'done');
+  expect(approvals).toEqual([{ toolId: 'codex-approval', decision: 'approve' }]);
+  expect((await say(child, 'keep going', CODEX_MESSAGE)).status).toBe(200);
+  await tab.status(child.id, 'done');
+  expect(turn.mock.calls.map(([call]) => [call.text, call.sessionId, call.model, call.access])).toEqual([
+    ['check the notes', null, CODEX_DEFAULT_MODEL, 'ask'],
+    ['keep going', CODEX_SESSION, CODEX_DEFAULT_MODEL, 'ask'],
+  ]);
+  expect(await tools.call('read_thread', { id: child.id })).toMatchObject({
+    agent: 'codex',
+    messages: expect.arrayContaining([{ by: 'codex', text: 'Codex: keep going' }]),
+  });
+  expect(claude.calls).toHaveLength(1);
+});
+
+test('MCP refuses a Codex start when Codex is missing or the supplied settings are invalid', async () => {
+  const start = async (settings: object = {}) => {
+    await startThread('make notes');
+    const tools = await acocrewTools();
+    return tools.call('start_thread', { agent: 'codex', text: 'do not start', ...settings });
+  };
+  const copies = git(shop, 'worktree', 'list');
+  expect(await start()).toEqual({ error: 'Codex is not installed on this server’s PATH.' });
+  const { turn } = codexFixture();
+  await serve(TWO_TURNS, undefined, { codexTurn: turn });
+  expect(await start({ model: HAIKU.model })).toEqual({ error: `${HAIKU.model} is not offered by Codex.` });
+  expect(turn).not.toHaveBeenCalled();
+  expect(git(shop, 'worktree', 'list')).toBe(copies);
+});
+
 test('Claude can list the threads in its repository that its owner sees, read one, and write in it', async () => {
   const jordan = await teammate('jordan', 'Jordan');
   const tab = await connect();
@@ -3274,6 +4129,22 @@ test('a deleted thread takes its worktree and branches with it, changes and all,
   expect(branches(blog)).not.toContain('fix/notes');
   expect(git(blog, 'branch', '--show-current')).toBe('main');
   expect((await places(channel)).worktrees.map((worktree) => worktree.path)).not.toContain(folder);
+});
+
+// The thread list deletes all the threads someone ticked at once, so their worktrees go from one repository at once.
+test('threads deleted at the same time each take their own worktree and branch', async () => {
+  const channel = await addChannel(blog);
+  const worktreesBefore = git(blog, 'worktree', 'list');
+  const start = async (text: string) =>
+    (await (await post('/api/threads', { channelId: channel.id, text, from: 'main', ...HAIKU })).json()) as Thread;
+  const made = [await start('one'), await start('two'), await start('three'), await start('four')];
+
+  for (const res of await Promise.all(made.map(deleteThread))) expect(res.status).toBe(200);
+  for (const thread of made) {
+    expect(existsSync(thread.path!)).toBe(false);
+    expect(branches(blog)).not.toContain(`acocrew/${thread.id.slice(0, 8)}`);
+  }
+  expect(git(blog, 'worktree', 'list')).toBe(worktreesBefore);
 });
 
 test('a branch that was there before the thread, and that Claude only checked out in its worktree, stays', async () => {
