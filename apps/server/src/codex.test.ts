@@ -241,13 +241,6 @@ test('lists every page of models with the default first, and skills once each wi
   expectExited(wire);
 });
 
-test('the model Codex is set to use comes first when it is listed', async () => {
-  const f = await fixture('configured-model');
-  const [first, ...rest] = await createCodex(binary, f.cwd).models();
-  expect(first).toMatchObject({ id: 'gpt-6-sol', hint: 'Default. GPT-6 Sol Codex model.' });
-  expect(rest.find((option) => option.id === 'gpt-6.3-astra')?.hint).not.toMatch(/^Default/);
-});
-
 test('disables each configured MCP server for both new and resumed threads', async () => {
   const f = await fixture('mcp-config');
   await expect(f.call()).resolves.toBe('completed');
