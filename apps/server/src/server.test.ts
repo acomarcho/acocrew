@@ -149,6 +149,11 @@ function fakeClaude(script: Line[], naming: Line[] = []) {
   const reconnected: string[] = [];
   // Set to make trying a server again take until it is let go, like a server that is slow to answer.
   let reconnecting: Promise<void> | undefined;
+  // Set to make the next process a real one that winds down slowly (see `windDown`).
+  let slow: { ms: number; file: string; last: string; exited: () => void } | undefined;
+  // Real processes still running, and conversations started while one was.
+  let alive = 0;
+  let overlaps = 0;
   let closed = 0;
   let interrupted = 0;
   let abandoned = 0;
@@ -177,6 +182,32 @@ function fakeClaude(script: Line[], naming: Line[] = []) {
     // Each process reaches its MCP servers on its own. Like the real thing, trying a server again throws when it
     // still cannot be reached.
     const mcp = structuredClone(MCP_STATUS);
+    if (alive) overlaps++;
+    // Started the way the SDK starts Claude when the server gives its own way to.
+    const spawning = slow;
+    slow = undefined;
+    const child =
+      spawning &&
+      options.spawnClaudeCodeProcess!({
+        command: 'sh',
+        // Like a real one, it ends once its input does, but only after writing one last entry.
+        args: [
+          '-c',
+          'cat >/dev/null; sleep "$0"; printf "%s\\n" "$1" >> "$2"',
+          `${spawning.ms / 1000}`,
+          spawning.last,
+          spawning.file,
+        ],
+        env: process.env,
+        signal: new AbortController().signal,
+      });
+    if (child) {
+      alive++;
+      child.once('exit', () => {
+        alive--;
+        spawning.exited();
+      });
+    }
     const abort = new AbortController();
     const users = prompt[Symbol.asyncIterator]();
     let kill = () => {};
@@ -243,6 +274,8 @@ function fakeClaude(script: Line[], naming: Line[] = []) {
         dead = true;
         abort.abort();
         kill();
+        // The SDK ends the process's input and does not wait for it to exit.
+        child?.stdin.end();
         // A killed process never finishes its turn. The next one starts at the next user message.
         while (script[pos] && !('_user' in script[pos])) pos++;
       },
@@ -290,6 +323,12 @@ function fakeClaude(script: Line[], naming: Line[] = []) {
       reconnecting = new Promise<void>((resolve) => (release = resolve));
       return release;
     },
+    // The next process keeps running for `ms` after it is closed, then writes `last` to the end of `file` (its
+    // conversation) and exits. Settles once it has.
+    windDown: (ms: number, file: string, last: string) =>
+      new Promise<void>((exited) => (slow = { ms, file, last, exited })),
+    // How many conversations were started while an earlier process was still running.
+    overlaps: () => overlaps,
     closed: () => closed,
     interrupted: () => interrupted,
     abandoned: () => abandoned,
@@ -311,6 +350,8 @@ const GH = fileURLToPath(new URL('./fixtures/gh.js', import.meta.url));
 process.env.GH_CONFIG_DIR = join(home, '.gh');
 mkdirSync(process.env.GH_CONFIG_DIR);
 const githubLogins = join(process.env.GH_CONFIG_DIR, 'hosts.json');
+// Claude Code's own files (its conversations) are looked for in this folder too, so no test touches the real ones.
+process.env.CLAUDE_CONFIG_DIR = join(home, '.claude');
 // What a real `gh auth status --json hosts` printed with two accounts logged in (names changed).
 const TWO_ACCOUNTS = fileURLToPath(new URL('./fixtures/gh-status.json', import.meta.url));
 const git = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
@@ -1128,7 +1169,7 @@ test('a thread with a wakeup scheduled waits for it, however long, and Claude sp
   expect(done.tasks).toEqual([]);
   expect(tab.screen(thread.id).at(-1)).toBe('message: woke');
   // Nothing is scheduled any more, so a quiet process is closed again.
-  vi.advanceTimersByTime(10 * 60_000);
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
   expect(claude.closed()).toBe(1);
 });
 
@@ -1150,7 +1191,7 @@ test('when the turn a wakeup starts fails, the thread is not left waiting for a 
 
   const failed = await tab.status(thread.id, 'failed');
   expect(failed.tasks).toEqual([]);
-  vi.advanceTimersByTime(10 * 60_000);
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
   expect(claude.closed()).toBe(1);
 });
 
@@ -1634,7 +1675,7 @@ test('a Claude process with nothing to do for ten minutes is closed, and the nex
   const thread = await startThread('make notes');
   await tab.status(thread.id, 'done');
   expect(claude.closed()).toBe(0);
-  vi.advanceTimersByTime(10 * 60_000);
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
   expect(claude.closed()).toBe(1);
   vi.useRealTimers();
 
@@ -3665,6 +3706,130 @@ test('an idle thread can go from a proxy model to Claude and back, in the same c
   expect(claude.closed()).toBe(1);
   expect(claude.calls[1]).toMatchObject({ model: 'claude-opus-5-5[1m]', resume: SESSION, env: undefined });
   expect(claude.calls[1].settings).toEqual({ fastMode: false, autoCompactEnabled: true, env: {} });
+});
+
+// A real conversation Claude Code kept: a turn on Opus, then two on DeepSeek through the proxy. DeepSeek's
+// thinking is not signed, and one block of it is a single space (taken from a thread that broke this way).
+// Anthropic turns the whole conversation down over that block, so Claude's models get it without unsigned thinking.
+test('going from a proxy model to Claude takes the thinking Anthropic did not sign out of the conversation', async () => {
+  const kept = fileURLToPath(new URL('./fixtures/proxy-thinking.jsonl', import.meta.url));
+  const file = join(process.env.CLAUDE_CONFIG_DIR!, 'projects', '-code-notes', `${SESSION}.jsonl`);
+  mkdirSync(join(file, '..'), { recursive: true });
+  copyFileSync(kept, file);
+  onTestFinished(() => rmSync(file));
+  const thinking = (path: string) =>
+    readFileSync(path, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .flatMap((line) => JSON.parse(line).message?.content ?? [])
+      .filter((block: { type: string }) => block.type === 'thinking');
+
+  const tab = await connect();
+  const thread = await startThread('make notes', DEEPSEEK);
+  await tab.status(thread.id, 'done');
+  await say(thread, 'what is in them?', OPUS);
+  await tab.status(thread.id, 'done');
+  expect(thinking(kept).filter((block) => !block.signature)).toHaveLength(6);
+  expect(thinking(file)).toEqual(thinking(kept).filter((block) => block.signature));
+});
+
+// A real conversation Claude Code kept: a turn on Opus, then two on DeepSeek through the proxy. DeepSeek's
+// thinking is not signed, and one block of it is a single space (taken from a thread that broke this way).
+// `proxyConversation` puts a copy where Claude Code keeps the test thread's conversation.
+const PROXY_THINKING = fileURLToPath(new URL('./fixtures/proxy-thinking.jsonl', import.meta.url));
+function proxyConversation() {
+  const file = join(process.env.CLAUDE_CONFIG_DIR!, 'projects', '-code-notes', `${SESSION}.jsonl`);
+  mkdirSync(join(file, '..'), { recursive: true });
+  copyFileSync(PROXY_THINKING, file);
+  onTestFinished(() => rmSync(file));
+  return file;
+}
+const thinking = (path: string) =>
+  readFileSync(path, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .flatMap((line) => JSON.parse(line).message?.content ?? [])
+    .filter((block: { type: string }) => block.type === 'thinking');
+// The entry with a blank thinking block that DeepSeek wrote, the one Anthropic turns the conversation down over.
+const BLANK_THINKING = readFileSync(PROXY_THINKING, 'utf8')
+  .split('\n')
+  .find((line) => line.includes('"thinking":" "'))!;
+
+// Anthropic turns the whole conversation down over that block, so Claude's models get it without unsigned thinking.
+test('going from a proxy model to Claude takes the thinking Anthropic did not sign out of the conversation', async () => {
+  const file = proxyConversation();
+
+  const tab = await connect();
+  const thread = await startThread('make notes', DEEPSEEK);
+  await tab.status(thread.id, 'done');
+  await say(thread, 'what is in them?', OPUS);
+  await tab.status(thread.id, 'done');
+  expect(thinking(PROXY_THINKING).filter((block) => !block.signature)).toHaveLength(6);
+  expect(thinking(file)).toEqual(thinking(PROXY_THINKING).filter((block) => block.signature));
+});
+
+test('a message right after Stop waits until the stopped Claude has stopped writing the conversation', async () => {
+  const file = proxyConversation();
+  // DeepSeek is stopped mid-turn, and on its way out writes one more blank thinking block.
+  const stopped = claude.windDown(300, file, BLANK_THINKING);
+  const release = claude.pause((msg) => msg.type === 'system');
+  claude.pause(toolResult); // never released: Stop arrives while the Write tool is running
+  const tab = await connect();
+  const thread = await startThread('make notes', DEEPSEEK);
+  await tab.open(thread.id);
+  release();
+  await tab.until('item', (e) => e.item.kind === 'tool');
+
+  await post(`/api/threads/${thread.id}/stop`);
+  await tab.status(thread.id, 'done');
+  await say(thread, 'what is in them?', OPUS);
+  await tab.status(thread.id, 'working');
+  await tab.status(thread.id, 'done');
+  await stopped;
+  expect(thinking(file).filter((block) => !block.signature)).toEqual([]);
+  expect(claude.overlaps()).toBe(0);
+  expect(claude.calls[1]).toMatchObject({ model: 'claude-opus-5-5[1m]', resume: SESSION });
+});
+
+test('a change of model on an idle thread starts the new Claude once the old one has exited', async () => {
+  const file = proxyConversation();
+  const closed = claude.windDown(300, file, BLANK_THINKING);
+  const tab = await connect();
+  const thread = await startThread('make notes', DEEPSEEK);
+  await tab.status(thread.id, 'done');
+
+  await say(thread, 'what is in them?', OPUS);
+  await tab.status(thread.id, 'done');
+  await closed;
+  expect(thinking(file).filter((block) => !block.signature)).toEqual([]);
+  expect(claude.closed()).toBe(1);
+  expect(claude.overlaps()).toBe(0);
+  expect(claude.calls[1]).toMatchObject({ model: 'claude-opus-5-5[1m]', resume: SESSION });
+});
+
+test('Stop on a message still waiting for the stopped Claude to exit means it never reaches Claude', async () => {
+  const stopped = claude.windDown(300, join(home, 'late.jsonl'), '{}');
+  const release = claude.pause((msg) => msg.type === 'system');
+  claude.pause(toolResult); // never released: Stop arrives while the Write tool is running
+  const tab = await connect();
+  const thread = await startThread('make notes');
+  await tab.open(thread.id);
+  release();
+  await tab.until('item', (e) => e.item.kind === 'tool');
+  await post(`/api/threads/${thread.id}/stop`);
+  await tab.status(thread.id, 'done');
+  await say(thread, 'never mind');
+  await tab.status(thread.id, 'working');
+  await post(`/api/threads/${thread.id}/stop`);
+  await tab.status(thread.id, 'done');
+  await stopped;
+  expect(claude.calls).toHaveLength(1);
+
+  await say(thread, 'what is in them?');
+  await tab.status(thread.id, 'working');
+  await tab.status(thread.id, 'done');
+  expect(claude.calls[1]).toMatchObject({ resume: SESSION });
+  expect(claude.said.at(-1)).toBe('what is in them?');
 });
 
 test('a new proxy set-up reaches an idle proxy thread with its next message', async () => {
