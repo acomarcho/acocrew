@@ -3138,7 +3138,8 @@ test("the model picker offers Claude's models and then the proxy's, and only Cla
     window: 1_000_000,
   });
   // Each model has the levels the proxy names for it, in order, and only ones Claude Code can ask for: MiniMax M3's
-  // "none" is not one of them, and the MiMo models cannot be told how hard to think at all.
+  // "none" and Kimi K3's "ultra" (a Codex level) are not among them, and the MiMo models cannot be told how hard to
+  // think at all.
   const efforts = Object.fromEntries(list.map((model) => [model.id, model.efforts]));
   expect(efforts).toMatchObject({
     'claude-opus-5-5': ['low', 'medium', 'high', 'xhigh', 'max'],
@@ -3233,6 +3234,9 @@ test('offers Codex’s own models when the CLI is available, separately from the
     { model: 'gpt-5.5', effort: 'max' },
     { serviceTier: 'ultrafast' },
     { serviceTier: 1 },
+    // Codex compacts on its own terms. Anything sent along would make it an ordinary paid prompt instead.
+    { text: '/compact keep the API notes' },
+    { text: '/compact', images: [await uploaded()] },
   ])
     expect((await create({ ...CODEX_START, ...settings })).status, JSON.stringify(settings)).toBe(400);
   expect(allThreads()).toEqual([]);

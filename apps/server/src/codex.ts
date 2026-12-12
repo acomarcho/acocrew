@@ -154,14 +154,14 @@ function openAppServer(binary: string, folder: string, hear: (message: Obj) => v
 
   function end() {
     ended = true;
-    for (const waiter of waiters.values()) waiter.reject(new Error('Codex turn ended.'));
+    for (const waiter of waiters.values()) waiter.reject(new Error('Codex is no longer connected.'));
     waiters.clear();
   }
   function send(message: Obj) {
     if (!ended) child.stdin.write(`${JSON.stringify(message)}\n`);
   }
   function request(method: string, params: Obj) {
-    if (ended) return Promise.reject(new Error('Codex turn ended.'));
+    if (ended) return Promise.reject(new Error('Codex is no longer connected.'));
     const id = ++serial;
     return new Promise<Obj>((resolve, reject) => {
       waiters.set(id, { method, resolve, reject });
@@ -178,7 +178,7 @@ function openAppServer(binary: string, folder: string, hear: (message: Obj) => v
   child.once('close', (code, sig) =>
     fail(
       new Error(
-        `Codex closed before finishing its turn (${sig ?? code ?? 'no exit status'}).${stderr.trim() ? `\n${stderr.trim()}` : ''}`,
+        `Codex closed before it was done (${sig ?? code ?? 'no exit status'}).${stderr.trim() ? `\n${stderr.trim()}` : ''}`,
       ),
     ),
   );
@@ -202,7 +202,7 @@ function openAppServer(binary: string, folder: string, hear: (message: Obj) => v
     // Let the final line and a reply in the same read finish routing first. The child can close stdout without
     // actually exiting, so waiting only for its exit could leave a caller stuck forever.
     queueMicrotask(() => {
-      if (!closed) fail(new Error('Codex closed its output before finishing its turn.'));
+      if (!closed) fail(new Error('Codex closed its output before it was done.'));
     });
   });
 
@@ -632,8 +632,7 @@ export function createCodexTurn(binary: string): CodexTurn {
         config: servers.length
           ? { mcp_servers: Object.fromEntries(servers.map((name) => [name, { enabled: false }])) }
           : undefined,
-        // On resume, let Codex restore the saved model and provider. Only an unwritten legacy
-        // thread needs its old model supplied explicitly when starting over.
+        // A new thread starts on the picked model. A resumed one keeps its provider; `turn/start` sets the model.
         model: sessionId === null ? model : undefined,
         approvalPolicy,
         approvalsReviewer: 'user',
@@ -716,7 +715,7 @@ export function createCodexTurn(binary: string): CodexTurn {
   };
 }
 
-const COMPACT = '/compact';
+export const COMPACT = '/compact';
 // What a Codex message box offers after a `/` besides skills.
 const COMMANDS: Command[] = [
   { name: 'compact', description: 'Summarize the conversation so far to free up context', hint: '', skill: false },

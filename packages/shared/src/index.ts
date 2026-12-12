@@ -157,7 +157,8 @@ export type Model = {
   window: number | null;
 };
 
-const ALL_EFFORTS = EFFORTS.map((effort) => effort.id).filter((id) => id !== 'ultra');
+// The levels Claude Code accepts. It ignores any other, so only these are offered for Claude.
+export const CLAUDE_EFFORTS = EFFORTS.map((effort) => effort.id).filter((id) => id !== 'ultra');
 
 // Claude's own models, run with the server machine's Claude login. Any other model a thread uses comes from the
 // model proxy (see `ProxySettings`): Claude Code runs as always, but talks to the proxy instead of Anthropic.
@@ -168,7 +169,7 @@ export const MODELS: Model[] = [
     hint: 'Most capable',
     bigContext: true,
     fast: true,
-    efforts: ALL_EFFORTS,
+    efforts: CLAUDE_EFFORTS,
     window: null,
   },
   {
@@ -177,7 +178,7 @@ export const MODELS: Model[] = [
     hint: 'Balanced',
     bigContext: true,
     fast: false,
-    efforts: ALL_EFFORTS,
+    efforts: CLAUDE_EFFORTS,
     window: null,
   },
   {
@@ -186,7 +187,7 @@ export const MODELS: Model[] = [
     hint: 'Fastest',
     bigContext: false,
     fast: false,
-    efforts: ALL_EFFORTS,
+    efforts: CLAUDE_EFFORTS,
     window: null,
   },
 ];

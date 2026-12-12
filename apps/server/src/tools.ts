@@ -1,7 +1,15 @@
 // Tools that Claude in a thread can use on acocrew itself: start a thread, list threads, read one, write in one.
 // They run inside the server. Each Claude process gets its own set, made for the thread it runs in, so the tools
 // know who is asking without any login: they act as the person who owns that thread.
-import { ACCESS, CONTEXTS, EFFORTS, type Access, type Agent, type NewMessage, type Visibility } from '@acocrew/shared';
+import {
+  ACCESS,
+  CLAUDE_EFFORTS,
+  CONTEXTS,
+  type Access,
+  type Agent,
+  type NewMessage,
+  type Visibility,
+} from '@acocrew/shared';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
@@ -88,7 +96,7 @@ export function threadTools(threadId: string, { db, start, send }: ThreadOps) {
             .describe('Branch a new worktree starts from. Default: the remote main branch. Not used with "this".'),
           agent: z.enum(['claude', 'codex']).default('claude').describe('The coding agent for the new thread.'),
           model: z.string().optional().describe('Claude model. Omit for Codex to use its configured default.'),
-          effort: z.enum(ids(EFFORTS)).default('medium'),
+          effort: z.enum(CLAUDE_EFFORTS as [string, ...string[]]).default('medium'),
           context: z.enum(ids(CONTEXTS)).optional().describe('Claude context size. Omit for Codex.'),
           fast: z.boolean().default(false),
           access: z

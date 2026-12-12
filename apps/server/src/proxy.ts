@@ -1,6 +1,6 @@
 // The model proxy: a program such as CLIProxyAPI that answers like Anthropic's API and passes calls on to other
 // model providers. A thread on one of its models still runs Claude Code, pointed at the proxy instead of Anthropic.
-import { EFFORTS, MODELS, type Model, type NewProxySettings, type ProxySettings } from '@acocrew/shared';
+import { CLAUDE_EFFORTS, MODELS, type Model, type NewProxySettings, type ProxySettings } from '@acocrew/shared';
 import { eq } from 'drizzle-orm';
 import type { Db } from './db.ts';
 import { settings } from './schema.ts';
@@ -72,7 +72,7 @@ export function createProxy(db: Db) {
       .filter((model) => !isClaude(model.slug))
       .map(({ slug, context_window, max_context_window, supported_reasoning_levels }) => {
         const levels = (supported_reasoning_levels ?? []).map((level) => level.effort);
-        const efforts = EFFORTS.map((effort) => effort.id).filter((id) => levels.includes(id));
+        const efforts = CLAUDE_EFFORTS.filter((id) => levels.includes(id));
         const window = (context_window === max_context_window && context_window) || null;
         return {
           id: slug,

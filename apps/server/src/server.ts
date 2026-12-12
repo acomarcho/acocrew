@@ -53,7 +53,7 @@ import {
   temporaryPassword,
 } from './auth.ts';
 import { CHECK_MS, nextRun, readSchedule, shown, type Stored } from './automations.ts';
-import { CODEX_DEFAULT_MODEL, type Codex } from './codex.ts';
+import { CODEX_DEFAULT_MODEL, COMPACT, type Codex } from './codex.ts';
 import {
   automationCols,
   canSee,
@@ -176,6 +176,9 @@ export async function createApp({
     // The shared message format still needs a context value. Codex chooses its own window.
     if (message.context !== '200k' || message.fast)
       return 'Codex does not support Claude’s context or fast mode settings.';
+    // Codex summarizes on its own terms, so anything sent along would make it an ordinary prompt instead.
+    const extra = message.text !== COMPACT || message.images.length || message.files.length;
+    if (message.text.split(/\s/)[0] === COMPACT && extra) return `Codex’s ${COMPACT} takes nothing else with it.`;
     const models = await codex.models().catch(() => []);
     const model = message.model === CODEX_DEFAULT_MODEL ? models[0] : models.find(({ id }) => id === message.model);
     if (!model) return `${message.model} is not offered by Codex.`;

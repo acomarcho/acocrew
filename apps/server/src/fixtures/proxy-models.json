@@ -182,6 +182,10 @@
         {
           "description": "Maximum available reasoning depth for complex problems",
           "effort": "max"
+        },
+        {
+          "description": "Maximum reasoning with automatic task delegation",
+          "effort": "ultra"
         }
       ]
     },

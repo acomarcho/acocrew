@@ -571,6 +571,10 @@ const CODEX_ACCESS = ACCESS.map((option) =>
   option.id === 'full' ? { ...option, hint: 'Codex acts without asking' } : option,
 );
 
+// The speed picked, if the model offers it. Otherwise standard speed.
+const speedOf = (model: Model | undefined, serviceTier?: string | null) =>
+  model?.speeds?.some((speed) => speed.id === serviceTier) ? serviceTier! : null;
+
 // What a new thread starts with. A Codex one starts on Codex's default model (listed first) and its effort.
 export function newThreadSettings(draft: Draft, codexModels: Model[]): Settings {
   if (draft.agent !== 'codex') return { ...NEW_THREAD, ...draft.settings };
@@ -579,7 +583,7 @@ export function newThreadSettings(draft: Draft, codexModels: Model[]): Settings 
   return {
     model: model?.id ?? '',
     effort: nearestEffort(model?.efforts ?? [], picked.effort ?? model?.defaultEffort ?? 'medium'),
-    serviceTier: picked.serviceTier ?? null,
+    serviceTier: speedOf(model, picked.serviceTier),
     access: picked.access ?? 'ask',
     context: '200k',
     fast: false,
@@ -820,10 +824,9 @@ export function Composer({
             search="Search models"
             onChange={(id) => {
               const picked = models.find((option) => option.id === id)!;
-              // A model that says which effort it starts with starts there. A speed it lacks goes back to standard.
+              // A model that says which effort it starts with starts there.
               const effort = picked.defaultEffort ?? nearestEffort(picked.efforts, settings.effort);
-              const kept = picked.speeds?.some((speed) => speed.id === settings.serviceTier);
-              onSettings({ ...settings, model: id, effort, serviceTier: kept ? settings.serviceTier : null });
+              onSettings({ ...settings, model: id, effort, serviceTier: speedOf(picked, settings.serviceTier) });
             }}
           />
         )}
