@@ -65,3 +65,13 @@ test('nothing is suggested for a path, a link, a fraction or a name nobody has',
   ])
     expect(typed(text), text).toBeNull();
 });
+
+test('in a Codex box a `$` suggests skills only, wherever it is typed', () => {
+  const codex = (text: string) => suggest(LIST, text, text.length, true)?.items.map((c) => c.name);
+  expect(codex('$')).toEqual(['release-notes', 'concise-mode', 'broken', 'ship', 'figma:figma-use']);
+  expect(codex('first $co')).toEqual(['concise-mode']);
+  expect(codex('/co')).toEqual(['code-review', 'compact', 'context', 'concise-mode']);
+  expect(codex('costs $5')).toBeUndefined();
+  // Claude has no `$` names.
+  expect(typed('$')).toBeNull();
+});

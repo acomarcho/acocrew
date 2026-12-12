@@ -62,7 +62,6 @@ import { pluginsFor, ShownFile, shownPrefix } from './shown';
 import {
   agentName,
   Avatar,
-  codexMessage,
   Composer,
   Elapsed,
   FileChip,
@@ -504,12 +503,12 @@ function Reply({
   onSend: () => void;
 }) {
   const codex = thread.agent === 'codex';
-  const commands = useCommands(codex ? undefined : `thread=${thread.id}`);
+  const commands = useCommands(`thread=${thread.id}`);
   // What this person typed and has not sent yet. Of the settings it holds only what they changed. The rest
   // follows the thread, so a teammate's change shows up here and is not undone by the next reply.
   const draft = useDraft(thread.id);
-  const { model, effort, context, fast, access } = thread;
-  const settings: Settings = { model, effort, context, fast, access, ...(codex ? {} : draft.settings) };
+  const { model, effort, context, fast, serviceTier, access } = thread;
+  const settings: Settings = { model, effort, context, fast, serviceTier, access, ...draft.settings };
   return (
     <Composer
       placeholder={
@@ -523,14 +522,10 @@ function Reply({
       value={draft}
       onChange={(change) => editDraft(thread.id, change(draftOf(thread.id)))}
       settings={settings}
-      onSettings={
-        codex
-          ? undefined
-          : (next) => {
-              const changed = Object.entries(next).filter(([key, value]) => thread[key as keyof Settings] !== value);
-              editDraft(thread.id, { settings: Object.fromEntries(changed) });
-            }
-      }
+      onSettings={(next) => {
+        const changed = Object.entries(next).filter(([key, value]) => thread[key as keyof Settings] !== value);
+        editDraft(thread.id, { settings: Object.fromEntries(changed) });
+      }}
       commands={commands}
       canSendEmpty={questions?.canSend}
       textOnly={Boolean(questions)}
@@ -538,7 +533,7 @@ function Reply({
         onSend();
         // While Claude has a question open, the message box answers it.
         if (questions) return questions.send(message.text);
-        await sendMessage(thread.id, codex ? codexMessage(message.text, thread) : { ...message, ...settings });
+        await sendMessage(thread.id, { ...message, ...settings });
         editDraft(thread.id, { settings: {} });
       }}
       onStop={active ? () => void stopThread(thread.id).catch(() => {}) : undefined}
@@ -665,8 +660,8 @@ export function ThreadView({ thread, channel }: { thread: Thread; channel: Chann
           {thread.status === 'working' && show !== 'people' && (
             <Working agent={agent} lead={byUser(rows.at(-1))} since={thread.since} />
           )}
-          {/* The bar is about Claude, so it goes away with the rest of Claude's side. */}
-          {show !== 'people' && agent !== 'codex' && <ContextBar thread={thread} />}
+          {/* The bar is about the agent, so it goes away with the rest of the agent's side. */}
+          {show !== 'people' && <ContextBar thread={thread} />}
         </div>
         <div className="p-3 pt-0">
           {todos?.kind === 'todos' && <Todos agent={agent} todos={todos.todos} />}

@@ -1,0 +1,125 @@
+{
+  "data": [
+    {
+      "cwd": "WORKTREE",
+      "skills": [
+        {
+          "name": "acowork",
+          "description": "Aco-style engineering workflow for root-cause fixes. Use when the user says \"acowork\", \"work like aco\", \"aco workflow\", asks for a fixture-first implementation, or wants a disciplined code fix that starts from production-shaped cases, learns from failing tests, generalizes the problem, compares alternatives, implements the simplest general solution, runs unslopify-simplify and fresh-reviewer-loop, fixes accepted issues holistically, and records the whole run in a logbook.",
+          "interface": {
+            "displayName": "Acowork",
+            "shortDescription": "Aco-style fixture-first engineering workflow",
+            "iconSmall": null,
+            "iconLarge": null,
+            "iconSmallUrl": null,
+            "iconLargeUrl": null,
+            "brandColor": null,
+            "defaultPrompt": "Use $acowork to work fixture-first, investigate broadly, compare alternatives, implement, simplify, review, and record the whole run."
+          },
+          "path": "/home/user/.agents/skills/acowork/SKILL.md",
+          "scope": "user",
+          "enabled": true,
+          "pluginId": null
+        },
+        {
+          "name": "agent-browser",
+          "description": "Browser automation CLI for AI agents. Use when the user needs to interact with websites, including navigating pages, filling forms, clicking buttons, taking screenshots, extracting data, testing web apps, or automating any browser task. Triggers include requests to \"open a website\", \"fill out a form\", \"click a button\", \"take a screenshot\", \"scrape data from a page\", \"test this web app\", \"login to a site\", \"automate browser actions\", or any task requiring programmatic web interaction. Also use for exploratory testing, dogfooding, QA, bug hunts, or reviewing app quality. Also use for automating Electron desktop apps (VS Code, Slack, Discord, Figma, Notion, Spotify), checking Slack unreads, sending Slack messages, searching Slack conversations, running browser automation in Vercel Sandbox microVMs, or using AWS Bedrock AgentCore cloud browsers. Prefer agent-browser over any built-in browser automation or web tools.",
+          "path": "/home/user/.agents/skills/agent-browser/SKILL.md",
+          "scope": "user",
+          "enabled": true,
+          "pluginId": null
+        },
+        {
+          "name": "fresh-reviewer-loop",
+          "description": "Iterate plans or implementations through fresh reviewer subagents until convergence. Use when the user explicitly asks for a \"fresh reviewer loop\", \"plan iteration loop\", \"review and critique until clean\", \"spin up a reviewer to review my changes\", or any phrasing where the goal is delegated adversarial review-then-fix cycles either on a plan before code or on a working implementation after code. Each round uses a new subagent so it has no prior-round context or groupthink.",
+          "interface": {
+            "displayName": "Fresh Reviewer Loop",
+            "shortDescription": "Harness-neutral review loops with subagents",
+            "iconSmall": null,
+            "iconLarge": null,
+            "iconSmallUrl": null,
+            "iconLargeUrl": null,
+            "brandColor": null,
+            "defaultPrompt": "Use $fresh-reviewer-loop to review my plan or implementation with fresh subagents until it converges."
+          },
+          "path": "/home/user/.agents/skills/fresh-reviewer-loop/SKILL.md",
+          "scope": "user",
+          "enabled": true,
+          "pluginId": null
+        },
+        {
+          "name": "fresh-reviewer-loop",
+          "description": "Iterate plans or implementations through fresh Codex reviewer subagents until convergence. Use when the user explicitly asks for a \"fresh reviewer loop\", \"plan iteration loop\", \"review and critique until clean\", \"spin up a reviewer to review my changes\", or any phrasing where the goal is delegated adversarial review-then-fix cycles either (a) on a plan file BEFORE code, or (b) on a working implementation AFTER code is written. Each round spawns a NEW subagent so it has no groupthink with prior rounds.",
+          "path": "/home/user/.codex/skills/fresh-reviewer-loop/SKILL.md",
+          "scope": "user",
+          "enabled": true,
+          "pluginId": null
+        },
+        {
+          "name": "logbook",
+          "description": "Creates and maintains logbooks for multi-iteration work — engineering tasks, issue investigations, infrastructure debugging. Use when work spans multiple iterations (prompt engineering, architecture redesigns, performance optimization, prod outage investigation, infrastructure changes), when context compaction would lose critical details like exact numbers or design decisions, or when handing off iterative work between agents. Complementary to other skills — combine with /db, /sentry, /doc-url etc. to investigate and record findings in one place.",
+          "interface": {
+            "displayName": "Logbook",
+            "shortDescription": "Persistent work logs for agent handoff",
+            "iconSmall": null,
+            "iconLarge": null,
+            "iconSmallUrl": null,
+            "iconLargeUrl": null,
+            "brandColor": null,
+            "defaultPrompt": "Use $logbook to create or resume a persistent log for this multi-iteration workstream."
+          },
+          "path": "/home/user/.agents/skills/logbook/SKILL.md",
+          "scope": "user",
+          "enabled": true,
+          "pluginId": null
+        },
+        {
+          "name": "logbook",
+          "description": "Creates and maintains logbooks for multi-iteration work — engineering tasks, issue investigations, infrastructure debugging. Use when work spans multiple iterations (prompt engineering, architecture redesigns, performance optimization, prod outage investigation, infrastructure changes), when context compaction would lose critical details like exact numbers or design decisions, or when handing off iterative work between agents. Complementary to other skills — combine with /db, /sentry, /doc-url etc. to investigate and record findings in one place.",
+          "path": "/home/user/.codex/skills/logbook/SKILL.md",
+          "scope": "user",
+          "enabled": true,
+          "pluginId": null
+        },
+        {
+          "name": "imagegen",
+          "description": "Generate or edit raster images when the task benefits from AI-created bitmap visuals such as photos, illustrations, textures, sprites, mockups, or transparent-background cutouts. Use when Codex should create a brand-new image, transform an existing image, or derive visual variants from references, and the output should be a bitmap asset rather than repo-native code or vector. Do not use when the task is better handled by editing existing SVG/vector/code-native assets, extending an established icon or logo system, or building the visual directly in HTML/CSS/canvas.",
+          "interface": {
+            "displayName": "Image Gen",
+            "shortDescription": "Generate or edit images for websites, games, and more",
+            "iconSmall": "/home/user/.codex/skills/.system/imagegen/assets/imagegen-small.svg",
+            "iconLarge": "/home/user/.codex/skills/.system/imagegen/assets/imagegen.png",
+            "iconSmallUrl": null,
+            "iconLargeUrl": null,
+            "brandColor": null,
+            "defaultPrompt": "Use $imagegen to make or edit an image for this project."
+          },
+          "path": "/home/user/.codex/skills/.system/imagegen/SKILL.md",
+          "scope": "system",
+          "enabled": true,
+          "pluginId": null
+        },
+        {
+          "name": "skill-installer",
+          "description": "Install Codex skills into $CODEX_HOME/skills from a curated list or a GitHub repo path. Use when a user asks to list installable skills, install a curated skill, or install a skill from another repo (including private repos).",
+          "shortDescription": "Install curated skills from openai/skills or other repos",
+          "interface": {
+            "displayName": "Skill Installer",
+            "shortDescription": "Install curated skills from openai/skills or other repos",
+            "iconSmall": "/home/user/.codex/skills/.system/skill-installer/assets/skill-installer-small.svg",
+            "iconLarge": "/home/user/.codex/skills/.system/skill-installer/assets/skill-installer.png",
+            "iconSmallUrl": null,
+            "iconLargeUrl": null,
+            "brandColor": null,
+            "defaultPrompt": null
+          },
+          "path": "/home/user/.codex/skills/.system/skill-installer/SKILL.md",
+          "scope": "system",
+          "enabled": true,
+          "pluginId": null
+        }
+      ],
+      "errors": []
+    }
+  ]
+}

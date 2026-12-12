@@ -5,7 +5,7 @@ import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createCodexTurn, findCodex } from './codex.ts';
+import { createCodex, findCodex } from './codex.ts';
 import { openDb } from './db.ts';
 import { startServer } from './server.ts';
 
@@ -37,7 +37,7 @@ const { port, close } = await startServer(Number(process.env.PORT) || SERVER_POR
   secret,
   https: process.env.ACOCREW_HTTPS === '1',
   web,
-  codexTurn: codex ? createCodexTurn(codex) : undefined,
+  codex: codex ? createCodex(codex, home) : undefined,
 });
 console.log(`acocrew server listening on http://127.0.0.1:${port}${web ? ' (with the built web app)' : ''}`);
 

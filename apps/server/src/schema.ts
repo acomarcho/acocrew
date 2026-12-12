@@ -112,6 +112,8 @@ export const threads = sqliteTable('threads', {
   effort: text('effort').notNull(),
   context: text('context').notNull().default('1m'),
   fast: integer('fast', { mode: 'boolean' }).notNull().default(false),
+  // A Codex thread's faster service tier. Empty for standard speed, and for Claude.
+  serviceTier: text('service_tier'),
   access: text('access').$type<Access>().notNull().default('full'),
   status: text('status').$type<Status>().notNull(),
   // The worktree this thread works in. Null when it works right in the repository folder.
@@ -121,8 +123,10 @@ export const threads = sqliteTable('threads', {
   // The stored agent's own conversation ID. Only that agent can resume it.
   sessionId: text('session_id'),
   codexPendingRollout: text('codex_pending_rollout'),
-  // How many tokens the conversation took up in Claude's latest call. Empty until Claude has answered once.
+  // How many tokens the conversation took up in the agent's latest call. Empty until it has answered once.
   contextUsed: integer('context_used'),
+  // How many tokens the model keeps in view, as Codex said. Empty for Claude.
+  contextWindow: integer('context_window'),
   // Who started the thread. They decide who sees it.
   createdBy: text('created_by').references(() => user.id),
   // private: only whoever started it and the people in `shares`. public: everyone with an account.

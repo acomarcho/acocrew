@@ -1,26 +1,38 @@
-import type { Access, Answer, Item } from '@acocrew/shared';
+import { EFFORTS, type Access, type Answer, type Command, type Item, type Model } from '@acocrew/shared';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, realpath, stat } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { remember } from './remember.ts';
 import { nextAt } from './translate.ts';
 
+// Stands for Codex's own default model: in threads from before models could be picked, and in MCP starts that
+// leave the model out.
 export const CODEX_DEFAULT_MODEL = 'codex-default';
 export type CodexTurn = (params: {
   cwd: string;
   sessionId: string | null;
   pendingRollout?: string | null;
+  // `/compact` alone asks Codex to summarize the conversation instead of starting a turn with it.
   text: string;
+  // Attached images, as data URLs.
+  images: string[];
   model: string;
   effort: string;
+  // A faster service tier of the model, or null for standard speed.
+  serviceTier: string | null;
   access: Access;
   signal: AbortSignal;
   onSession: (id: string | null, pendingRollout?: string) => void;
   onItem: (item: Item, save: boolean) => void;
   onApproval: (item: Item) => Promise<Answer | null>;
+  // How many tokens the conversation takes up now, and how many the model keeps in view.
+  onUsage: (used: number, window: number | null) => void;
 }) => Promise<'completed' | 'interrupted'>;
+// Everything acocrew asks of Codex: turns, and what a thread can pick (models) and run (`/compact` and skills).
+export type Codex = { turn: CodexTurn; models(): Promise<Model[]>; commands(folder: string): Promise<Command[]> };
 
 type Obj = Record<string, unknown>;
 type RpcId = string | number;
@@ -32,6 +44,7 @@ type Outcome = Awaited<ReturnType<CodexTurn>> | Error;
 const obj = (value: unknown): Obj =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as Obj) : {};
 const str = (value: unknown) => (typeof value === 'string' ? value : '');
+const list = (value: unknown) => (Array.isArray(value) ? value.map(obj) : []);
 const rpcId = (value: unknown): value is RpcId => typeof value === 'string' || typeof value === 'number';
 const err = (value: unknown) => (value instanceof Error ? value : new Error(String(value)));
 const MAX_TOOL_TEXT = 20_000;
@@ -98,6 +111,154 @@ function refusal(method: string): Obj | undefined {
     case 'item/tool/call':
       return { success: false, contentItems: [] };
   }
+}
+
+// The answer that says no to a request Codex sent us.
+function refused(id: RpcId, method: string) {
+  const result = refusal(method);
+  return result
+    ? { id, result }
+    : { id, error: { code: -32601, message: 'This Codex server request is not supported.' } };
+}
+
+// One App Server child in `folder`, spoken to in JSON-RPC over stdio. Turns and the lists of models and skills all
+// go through here. `hear` gets every message that is not the reply to one of our requests, `fail` why the child
+// can no longer be talked to. After `end`, requests are refused and nothing is sent, but messages are still heard.
+function openAppServer(binary: string, folder: string, hear: (message: Obj) => void, fail: (error: Error) => void) {
+  const group = process.platform !== 'win32';
+  // Full access must not cause App Server to trust and load settings from the checkout.
+  const trust = `projects={${JSON.stringify(folder)}={trust_level="untrusted"}}`;
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: codexPath().join(delimiter) };
+  if (env.CODEX_HOME) env.CODEX_HOME = resolve(env.CODEX_HOME);
+  const child = spawn(binary, ['app-server', '--stdio', '-c', trust, ...toolArgs], {
+    cwd: folder,
+    env,
+    detached: group,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const waiters = new Map<
+    RpcId,
+    { method: string; resolve: (response: Obj) => void; reject: (error: Error) => void }
+  >();
+  let stderr = '';
+  let serial = 0;
+  let ended = false;
+  let closed = false;
+  const exited = new Promise<void>((resolve) =>
+    child.once('close', () => {
+      closed = true;
+      resolve();
+    }),
+  );
+
+  function end() {
+    ended = true;
+    for (const waiter of waiters.values()) waiter.reject(new Error('Codex turn ended.'));
+    waiters.clear();
+  }
+  function send(message: Obj) {
+    if (!ended) child.stdin.write(`${JSON.stringify(message)}\n`);
+  }
+  function request(method: string, params: Obj) {
+    if (ended) return Promise.reject(new Error('Codex turn ended.'));
+    const id = ++serial;
+    return new Promise<Obj>((resolve, reject) => {
+      waiters.set(id, { method, resolve, reject });
+      send({ id, method, params });
+    });
+  }
+
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    stderr = (stderr + chunk).slice(-4_000);
+  });
+  child.on('error', (error) => fail(new Error(`Could not launch Codex: ${error.message}`)));
+  child.stdin.on('error', (error) => fail(new Error(`Lost Codex's input: ${error.message}`)));
+  child.stdout.on('error', (error) => fail(new Error(`Lost Codex's output: ${error.message}`)));
+  child.once('close', (code, sig) =>
+    fail(
+      new Error(
+        `Codex closed before finishing its turn (${sig ?? code ?? 'no exit status'}).${stderr.trim() ? `\n${stderr.trim()}` : ''}`,
+      ),
+    ),
+  );
+  lines.on('line', (line: string) => {
+    if (!line.trim()) return;
+    try {
+      const message = obj(JSON.parse(line));
+      const { id } = message;
+      if (str(message.method) || !rpcId(id)) return hear(message);
+      const waiter = waiters.get(id);
+      if (!waiter) return;
+      waiters.delete(id);
+      if (message.error)
+        waiter.reject(new Error(`Codex ${waiter.method}: ${str(obj(message.error).message) || 'request failed'}`));
+      else waiter.resolve(obj(message.result));
+    } catch (error) {
+      fail(new Error(`Could not process a Codex event: ${err(error).message}`));
+    }
+  });
+  lines.on('close', () => {
+    // Let the final line and a reply in the same read finish routing first. The child can close stdout without
+    // actually exiting, so waiting only for its exit could leave a caller stuck forever.
+    queueMicrotask(() => {
+      if (!closed) fail(new Error('Codex closed its output before finishing its turn.'));
+    });
+  });
+
+  // Ends the conversation and stops the child. Resolves to whether it really exited.
+  async function close() {
+    end();
+    child.stdin.end();
+    // Give the protocol a chance to wind down, then kill only this child's own process group. Waiting here keeps
+    // the next turn (or worktree deletion) from racing App Server. Codex commands can have their own groups.
+    const waitForExit = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        void exited.then(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    const kill = (signal: NodeJS.Signals) => {
+      try {
+        if (group && child.pid) process.kill(-child.pid, signal);
+        else child.kill(signal);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      }
+    };
+    await waitForExit(150);
+    if (!closed) {
+      kill('SIGTERM');
+      await waitForExit(250);
+    }
+    if (!closed) {
+      kill('SIGKILL');
+      await waitForExit(500);
+    }
+    if (!closed) {
+      // A descendant could still hold a pipe open after the child exited. These pipes belong to this child only.
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.stdin.destroy();
+      await waitForExit(100);
+    }
+    lines.close();
+    return closed;
+  }
+
+  return { request, send, end, close };
+}
+type AppServer = ReturnType<typeof openAppServer>;
+
+async function initialize({ request, send }: AppServer) {
+  await request('initialize', {
+    clientInfo: { name: 'acocrew', version: '0.1.0' },
+    // 0.160 strips additionalPermissions from command approval requests unless the client opts in.
+    capabilities: { experimentalApi: true },
+  });
+  send({ method: 'initialized' });
 }
 
 function describeTool(item: Obj): Pick<Tool, 'name' | 'detail' | 'input'> | undefined {
@@ -192,13 +353,16 @@ export function createCodexTurn(binary: string): CodexTurn {
     sessionId,
     pendingRollout,
     text,
+    images,
     model,
     effort,
+    serviceTier,
     access,
     signal,
     onSession,
     onItem,
     onApproval,
+    onUsage,
   }) => {
     if (signal.aborted) return 'interrupted';
     // After a crash only provisional IDs can be discarded, and only if Codex never wrote their history.
@@ -210,30 +374,14 @@ export function createCodexTurn(binary: string): CodexTurn {
     const folder = await realpath(cwd);
     if (signal.aborted) return 'interrupted';
 
-    const group = process.platform !== 'win32';
-    // Full access must not cause App Server to trust and load settings from the checkout.
-    const trust = `projects={${JSON.stringify(folder)}={trust_level="untrusted"}}`;
-    const env: NodeJS.ProcessEnv = { ...process.env, PATH: codexPath().join(delimiter) };
-    if (env.CODEX_HOME) env.CODEX_HOME = resolve(env.CODEX_HOME);
-    const child = spawn(binary, ['app-server', '--stdio', '-c', trust, ...toolArgs], {
-      cwd: folder,
-      env,
-      detached: group,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const waiters = new Map<
-      RpcId,
-      { method: string; resolve: (response: Obj) => void; reject: (error: Error) => void }
-    >();
+    const server = openAppServer(binary, folder, hear, finish);
+    const { request, send } = server;
     const answers = new Map<RpcId, Tool>();
     const items = new Map<string, Message | Tool>();
     const finalized = new Set<string>();
     const patches = new Map<string, Obj>();
     const early: Obj[] = [];
-    let stderr = '';
     let turnError = '';
-    let serial = 0;
     let threadId: string | undefined;
     let newRollout: string | undefined;
     let turnId: string | undefined;
@@ -241,14 +389,7 @@ export function createCodexTurn(binary: string): CodexTurn {
     let turnSettled = false;
     let stopped = false;
     let terminal = false;
-    let closed = false;
     let stopTimer: ReturnType<typeof setTimeout> | undefined;
-    const exited = new Promise<void>((resolve) =>
-      child.once('close', () => {
-        closed = true;
-        resolve();
-      }),
-    );
     let settle!: (outcome: Outcome) => void;
     const result = new Promise<Outcome>((resolve) => {
       settle = resolve;
@@ -260,8 +401,7 @@ export function createCodexTurn(binary: string): CodexTurn {
       clearTimeout(bootTimer);
       clearTimeout(stopTimer);
       settle(stopped ? 'interrupted' : outcome);
-      for (const waiter of waiters.values()) waiter.reject(new Error('Codex turn ended.'));
-      waiters.clear();
+      server.end();
       answers.clear();
     }
 
@@ -275,19 +415,6 @@ export function createCodexTurn(binary: string): CodexTurn {
       interrupt();
     };
 
-    function send(message: Obj) {
-      if (!terminal) child.stdin.write(`${JSON.stringify(message)}\n`);
-    }
-
-    function request(method: string, params: Obj) {
-      if (terminal) return Promise.reject(new Error('Codex turn ended.'));
-      const id = ++serial;
-      return new Promise<Obj>((resolve, reject) => {
-        waiters.set(id, { method, resolve, reject });
-        send({ id, method, params });
-      });
-    }
-
     function interrupt() {
       if (threadId && turnId) {
         // The reply only acknowledges the request. Keep waiting for the terminal event or the stop deadline.
@@ -295,13 +422,13 @@ export function createCodexTurn(binary: string): CodexTurn {
       }
     }
 
-    function rejectRequest(id: RpcId, method: string) {
-      const result = refusal(method);
-      send(
-        result
-          ? { id, result }
-          : { id, error: { code: -32601, message: 'This Codex server request is not supported.' } },
-      );
+    // The turn is known by its ID from here on. Events that came before it are handled now.
+    function adopt(id: string) {
+      if (turnId || !id) return;
+      turnId = id;
+      clearTimeout(bootTimer);
+      if (stopped) interrupt();
+      for (const message of early.splice(0)) hear(message);
     }
 
     async function approve(id: RpcId, method: string, params: Obj) {
@@ -312,7 +439,7 @@ export function createCodexTurn(binary: string): CodexTurn {
           ? approvalDetails(method, params, patch)
           : undefined;
       if (!details || (details.input?.length ?? 0) > MAX_TOOL_TEXT || details.detail.length > MAX_TOOL_TEXT)
-        return rejectRequest(id, method);
+        return send(refused(id, method));
       if (answers.has(id)) return;
       const item: Tool = {
         id: randomUUID(),
@@ -349,6 +476,12 @@ export function createCodexTurn(binary: string): CodexTurn {
       if (!itemId || finalized.has(itemId)) return;
       const prior = items.get(itemId);
       const base = { id: prior?.id ?? randomUUID(), at: prior?.at ?? nextAt() };
+      if (raw.type === 'contextCompaction') {
+        if (!done) return;
+        finalized.add(itemId);
+        onItem({ ...base, kind: 'notice', text: 'Codex summarized the earlier conversation.' }, true);
+        return;
+      }
       if (raw.type === 'agentMessage') {
         if (!done || typeof raw.text !== 'string') return;
         const item: Message = { ...base, kind: 'message', by: 'codex', text: raw.text };
@@ -393,10 +526,8 @@ export function createCodexTurn(binary: string): CodexTurn {
         turnSettled = true;
         const turn = obj(params.turn);
         if (!stopped) {
-          if (Array.isArray(turn.items)) {
-            for (const raw of turn.items.map(obj)) {
-              if (raw.status !== 'inProgress') emitItem(raw, true);
-            }
+          for (const raw of list(turn.items)) {
+            if (raw.status !== 'inProgress') emitItem(raw, true);
           }
           for (const item of answers.values()) closeApproval(item, false);
         }
@@ -406,6 +537,13 @@ export function createCodexTurn(binary: string): CodexTurn {
       if (stopped) return;
       if (method === 'error') {
         if (params.willRetry === false) turnError = str(obj(params.error).message);
+        return;
+      }
+      if (method === 'thread/tokenUsage/updated') {
+        const usage = obj(params.tokenUsage);
+        const used = obj(usage.last).totalTokens;
+        const window = usage.modelContextWindow;
+        if (typeof used === 'number') onUsage(used, typeof window === 'number' ? window : null);
         return;
       }
       if (method === 'item/started' || method === 'item/completed')
@@ -436,31 +574,28 @@ export function createCodexTurn(binary: string): CodexTurn {
     }
 
     function hear(message: Obj) {
-      if (terminal) return;
       const { id } = message;
       const method = str(message.method);
-      if (!method && rpcId(id)) {
-        const waiter = waiters.get(id);
-        if (!waiter) return;
-        waiters.delete(id);
-        if (message.error) {
-          if (waiter.method === 'turn/start') turnSettled = true;
-          waiter.reject(new Error(`Codex ${waiter.method}: ${str(obj(message.error).message) || 'request failed'}`));
-        } else waiter.resolve(obj(message.result));
+      const params = obj(message.params);
+      // The turn is over, but the child is still read while it stops. Only a confirmation that this turn ended counts.
+      const turnOf = method === 'turn/completed' || method === 'turn/started' ? obj(params.turn).id : params.turnId;
+      if (terminal) {
+        if (turnId && method === 'turn/completed' && params.threadId === threadId && turnOf === turnId)
+          turnSettled = true;
         return;
       }
-      const params = obj(message.params);
       if (rpcId(id) && (!isApproval(method) || stopped || !sentTurn || params.threadId !== threadId))
-        return rejectRequest(id, method);
+        return send(refused(id, method));
       if (!sentTurn || params.threadId !== threadId) return;
       const resolved = method === 'serverRequest/resolved';
-      const eventTurn = method === 'turn/completed' ? obj(params.turn).id : params.turnId;
-      if (!resolved && !str(eventTurn)) {
-        if (rpcId(id)) rejectRequest(id, method);
+      if (!resolved && !str(turnOf)) {
+        if (rpcId(id)) send(refused(id, method));
         return;
       }
       if (!turnId) {
-        // Codex can publish events, including requests, before replying to turn/start.
+        // Only we start turns in this child, on a thread that was idle, so the first one to start is ours. Codex
+        // can publish events, including requests, before saying so.
+        if (method === 'turn/started') return adopt(str(turnOf));
         if (early.length >= 1_024) return finish(new Error('Codex sent too many events before identifying its turn.'));
         early.push(message);
         return;
@@ -470,8 +605,8 @@ export function createCodexTurn(binary: string): CodexTurn {
         if (item && answers.delete(params.requestId) && !stopped) closeApproval(item, false);
         return;
       }
-      if (eventTurn !== turnId) {
-        if (rpcId(id)) rejectRequest(id, method);
+      if (turnOf !== turnId) {
+        if (rpcId(id)) send(refused(id, method));
         return;
       }
       if (rpcId(id)) void approve(id, method, params).catch((error: unknown) => finish(err(error)));
@@ -479,50 +614,11 @@ export function createCodexTurn(binary: string): CodexTurn {
     }
 
     const bootTimer = setTimeout(() => finish(new Error('Codex did not start its turn in time.')), BOOT_MS);
-    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-      stderr = (stderr + chunk).slice(-4_000);
-    });
-    child.on('error', (error) => finish(new Error(`Could not launch Codex: ${error.message}`)));
-    child.stdin.on('error', (error) => finish(new Error(`Lost Codex's input: ${error.message}`)));
-    child.stdout.on('error', (error) => finish(new Error(`Lost Codex's output: ${error.message}`)));
-    child.once('close', (code, sig) =>
-      finish(
-        new Error(
-          `Codex closed before finishing its turn (${sig ?? code ?? 'no exit status'}).${stderr.trim() ? `\n${stderr.trim()}` : ''}`,
-        ),
-      ),
-    );
-    lines.on('line', (line: string) => {
-      if (!line.trim() || (terminal && (!turnId || turnSettled))) return;
-      try {
-        const message = obj(JSON.parse(line));
-        if (!terminal) return hear(message);
-        // Keep reading during cleanup, but only use a matching confirmation that the turn ended.
-        const params = obj(message.params);
-        if (message.method === 'turn/completed' && params.threadId === threadId && obj(params.turn).id === turnId) {
-          turnSettled = true;
-        }
-      } catch (error) {
-        finish(new Error(`Could not process a Codex event: ${err(error).message}`));
-      }
-    });
-    lines.on('close', () => {
-      // Let the final line and a turn/start reply in the same read finish routing first. The child can close stdout
-      // without actually exiting, so waiting only for its exit could leave the thread stuck forever.
-      queueMicrotask(() => {
-        if (!terminal && !closed) finish(new Error('Codex closed its output before finishing its turn.'));
-      });
-    });
     signal.addEventListener('abort', stop, { once: true });
     if (signal.aborted) stop();
 
     async function start() {
-      await request('initialize', {
-        clientInfo: { name: 'acocrew', version: '0.1.0' },
-        // 0.160 strips additionalPermissions from command approval requests unless the client opts in.
-        capabilities: { experimentalApi: true },
-      });
-      send({ method: 'initialized' });
+      await initialize(server);
       const config = obj((await request('config/read', { cwd: folder, includeLayers: false })).config);
       checkTools(config);
       // Codex merges config tables, so an empty table does not disable existing MCP servers.
@@ -538,7 +634,7 @@ export function createCodexTurn(binary: string): CodexTurn {
           : undefined,
         // On resume, let Codex restore the saved model and provider. Only an unwritten legacy
         // thread needs its old model supplied explicitly when starting over.
-        model: sessionId === null && model !== CODEX_DEFAULT_MODEL ? model : undefined,
+        model: sessionId === null ? model : undefined,
         approvalPolicy,
         approvalsReviewer: 'user',
         sandbox,
@@ -575,60 +671,36 @@ export function createCodexTurn(binary: string): CodexTurn {
       onSession(threadId, newRollout);
       if (stopped || terminal) return;
       sentTurn = true;
-      const started = await request('turn/start', {
-        threadId,
-        input: [{ type: 'text', text, text_elements: [] }],
-        effort: effort || null,
-        approvalPolicy,
-        sandboxPolicy,
+      const input = [
+        ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+        ...images.map((url) => ({ type: 'image', url })),
+      ];
+      // The model, effort and speed hold for later turns too, so every turn says them.
+      const started = await (
+        text === COMPACT && !images.length
+          ? request('thread/compact/start', { threadId })
+          : request('turn/start', {
+              threadId,
+              input,
+              model,
+              effort: effort || null,
+              serviceTier,
+              approvalPolicy,
+              sandboxPolicy,
+            })
+      ).catch((error: unknown) => {
+        // Codex refused it, so no turn runs.
+        if (!terminal) turnSettled = true;
+        throw error;
       });
-      if (terminal) return;
-      turnId = str(obj(started.turn).id);
-      if (!turnId) throw new Error('Codex did not return a turn ID.');
-      clearTimeout(bootTimer);
-      if (stopped) interrupt();
-      for (const message of early.splice(0)) hear(message);
+      // A compaction's turn is only known from its `turn/started` event.
+      adopt(str(obj(started.turn).id));
     }
     void start().catch((error: unknown) => finish(err(error)));
 
     const outcome = await result;
     signal.removeEventListener('abort', stop);
-    child.stdin.end();
-    // Give the protocol a chance to wind down, then kill only this turn's own process group. Waiting here keeps
-    // the next turn (or worktree deletion) from racing App Server. Codex commands can have their own groups.
-    const waitForExit = (ms: number) =>
-      new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, ms);
-        void exited.then(() => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    const kill = (signal: NodeJS.Signals) => {
-      try {
-        if (group && child.pid) process.kill(-child.pid, signal);
-        else child.kill(signal);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-      }
-    };
-    await waitForExit(150);
-    if (!closed) {
-      kill('SIGTERM');
-      await waitForExit(250);
-    }
-    if (!closed) {
-      kill('SIGKILL');
-      await waitForExit(500);
-    }
-    if (!closed) {
-      // A descendant could still hold a pipe open after the child exited. These pipes belong to this turn only.
-      child.stdout.destroy();
-      child.stderr.destroy();
-      child.stdin.destroy();
-      await waitForExit(100);
-    }
-    lines.close();
+    const closed = await server.close();
     // A closed App Server pipe does not prove a command in another process group has stopped.
     if (!closed || (sentTurn && !turnSettled)) {
       const detail = outcome instanceof Error ? ` ${outcome.message}` : '';
@@ -642,4 +714,93 @@ export function createCodexTurn(binary: string): CodexTurn {
     if (outcome instanceof Error) throw outcome;
     return outcome;
   };
+}
+
+const COMPACT = '/compact';
+// What a Codex message box offers after a `/` besides skills.
+const COMMANDS: Command[] = [
+  { name: 'compact', description: 'Summarize the conversation so far to free up context', hint: '', skill: false },
+];
+// How long the lists of models and skills are kept before Codex is asked again.
+const CATALOG_MS = 60_000;
+
+type Read<T> = (request: AppServer['request'], folder: string) => Promise<T>;
+// Asks a short-lived App Server in `folder`, then stops it. Codex's own requests to us are refused.
+async function ask<T>(binary: string, path: string, read: Read<T>) {
+  const folder = await realpath(path);
+  let fail!: (error: Error) => void;
+  const failed = new Promise<never>((_, reject) => (fail = reject));
+  failed.catch(() => {});
+  const server = openAppServer(
+    binary,
+    folder,
+    (message) => rpcId(message.id) && server.send(refused(message.id, str(message.method))),
+    fail,
+  );
+  const timer = setTimeout(() => fail(new Error('Codex did not answer in time.')), BOOT_MS);
+  try {
+    return await Promise.race([initialize(server).then(() => read(server.request, folder)), failed]);
+  } finally {
+    clearTimeout(timer);
+    await server.close();
+  }
+}
+
+// Every model Codex lists, its default first: the one Codex's settings name, or else the one Codex calls default.
+// Only the effort levels acocrew has a name for are offered.
+const listModels: Read<Model[]> = async (request) => {
+  const config = obj((await request('config/read', { includeLayers: false })).config);
+  const data: Obj[] = [];
+  let cursor = '';
+  do {
+    const page = await request('model/list', cursor ? { cursor } : {});
+    data.push(...list(page.data));
+    cursor = str(page.nextCursor);
+  } while (cursor);
+  const fallback = data.find((model) => model.isDefault === true)?.model;
+  const chosen = data.some((model) => model.model === config.model) ? config.model : fallback;
+  const known = new Set(EFFORTS.map((option) => option.id));
+  const isDefault = (model: Obj) => Number(model.model === chosen);
+  return data
+    .toSorted((a, b) => isDefault(b) - isDefault(a))
+    .map((model) => ({
+      id: str(model.model),
+      name: str(model.displayName) || str(model.model),
+      hint: [isDefault(model) && 'Default.', str(model.description)].filter(Boolean).join(' '),
+      bigContext: false,
+      fast: false,
+      efforts: list(model.supportedReasoningEfforts)
+        .map((option) => str(option.reasoningEffort))
+        .filter((id) => known.has(id)),
+      defaultEffort: str(model.defaultReasoningEffort) || undefined,
+      speeds: list(model.serviceTiers).map((tier) => ({
+        id: str(tier.id),
+        name: str(tier.name) || str(tier.id),
+        hint: str(tier.description),
+      })),
+      window: null,
+    }));
+};
+
+// `/compact` and the skills Codex has in `folder`, each name once. A skill is used by writing `$name`.
+const listCommands: Read<Command[]> = async (request, folder) => {
+  const { data } = await request('skills/list', { cwds: [folder] });
+  const skills = list(data)
+    .flatMap((entry) => list(entry.skills))
+    .filter((skill) => skill.enabled === true && str(skill.name));
+  const unique = skills.filter((skill, at) => skills.findIndex((other) => other.name === skill.name) === at);
+  const listed = unique.map(({ name, description }) => ({
+    name: str(name),
+    description: str(description),
+    hint: '',
+    skill: true,
+  }));
+  return [...COMMANDS, ...listed];
+};
+
+// `home` is where Codex is asked for its models: they are the same in every folder.
+export function createCodex(binary: string, home: string): Codex {
+  const models = remember(CATALOG_MS, (folder) => ask(binary, folder, listModels));
+  const commands = remember(CATALOG_MS, (folder) => ask(binary, folder, listCommands));
+  return { turn: createCodexTurn(binary), models: () => models(home), commands };
 }

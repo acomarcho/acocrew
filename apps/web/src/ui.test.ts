@@ -1,6 +1,6 @@
-import type { Model, Thread } from '@acocrew/shared';
+import type { Model } from '@acocrew/shared';
 import { expect, test } from 'vite-plus/test';
-import { agentName, codexMessage, nearestEffort, NEW_THREAD, newThreadSettings, sends } from './ui';
+import { agentName, nearestEffort, NEW_THREAD, newThreadSettings, sends } from './ui';
 
 // A key press in a message box, as the browser reports it.
 const press = (key: string, held: { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean } = {}) => ({
@@ -47,17 +47,36 @@ test('a model whose thinking cannot be set keeps whatever level was picked', () 
   expect(nearestEffort([], 'medium')).toBe('medium');
 });
 
-const CODEX: Model = {
-  id: 'gpt-5.5',
-  name: 'gpt-5.5',
-  hint: 'Through Codex',
-  bigContext: false,
-  fast: false,
-  efforts: ['low', 'medium', 'high', 'xhigh'],
-  window: null,
-};
+// Two of the models a real Codex listed (see the server's fixtures), its default first.
+const CODEX: Model[] = [
+  {
+    id: 'gpt-6.3-astra',
+    name: 'GPT 6.3 Astra',
+    hint: 'Default. GPT-6.3 Astra for complex coding and professional work.',
+    bigContext: false,
+    fast: false,
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    defaultEffort: 'medium',
+    speeds: [{ id: 'priority', name: 'Fast', hint: '2x speed, increased usage' }],
+    window: null,
+  },
+  {
+    id: 'gpt-6.2-sol',
+    name: 'GPT 6.2 Sol',
+    hint: '',
+    bigContext: false,
+    fast: false,
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    defaultEffort: 'low',
+    speeds: [
+      { id: 'priority', name: 'Fast', hint: '' },
+      { id: 'ultrafast', name: 'Ultrafast', hint: '' },
+    ],
+    window: null,
+  },
+];
 
-test('new Codex threads use the configured model, separate settings and text-only wire values', () => {
+test('a new Codex thread starts on Codex’s default model and its effort, apart from what Claude had picked', () => {
   const draft = {
     text: 'hello',
     images: ['cat.png'],
@@ -67,45 +86,19 @@ test('new Codex threads use the configured model, separate settings and text-onl
   const codex = { ...draft, agent: 'codex' as const };
   expect(newThreadSettings(draft, CODEX)).toEqual({ ...NEW_THREAD, ...draft.settings });
   expect(newThreadSettings(codex, CODEX)).toEqual({
-    model: CODEX.id,
+    model: 'gpt-6.3-astra',
     effort: 'medium',
+    serviceTier: null,
     access: 'ask',
     context: '200k',
     fast: false,
   });
-  const picked = newThreadSettings({ ...codex, codexSettings: { access: 'full', effort: 'high' } }, CODEX);
-  expect(codexMessage(codex.text, picked)).toEqual({
-    text: 'hello',
-    images: [],
-    files: [],
-    model: CODEX.id,
-    effort: 'high',
-    access: 'full',
-    context: '200k',
-    fast: false,
-  });
-});
-
-test('Codex replies keep the thread settings and do not send a runtime switch', () => {
-  const thread = {
-    agent: 'codex' as const,
-    model: 'retired-model',
-    effort: 'xhigh',
-    access: 'ask' as const,
-    context: '1m',
-    fast: true,
-  };
-  expect(codexMessage('carry on', thread)).toEqual({
-    text: 'carry on',
-    images: [],
-    files: [],
-    model: 'retired-model',
-    effort: 'xhigh',
-    access: 'ask',
-    context: '200k',
-    fast: false,
-  });
-  const label = (thread: Pick<Thread, 'agent' | 'model'>) => agentName(thread.agent);
-  expect(label(thread)).toBe('Codex');
-  expect(label({ ...thread, agent: 'claude' })).toBe('Claude');
+  const picked = { model: 'gpt-6.2-sol', effort: 'ultra', serviceTier: 'ultrafast', access: 'full' } as const;
+  expect(newThreadSettings({ ...codex, codexSettings: picked }, CODEX)).toMatchObject(picked);
+  // Only the model picked: the thread starts at that model's own effort.
+  expect(newThreadSettings({ ...codex, codexSettings: { model: 'gpt-6.2-sol' } }, CODEX).effort).toBe('low');
+  // A model Codex no longer lists falls back to the default.
+  expect(newThreadSettings({ ...codex, codexSettings: { model: 'retired' } }, CODEX).model).toBe('gpt-6.3-astra');
+  expect(agentName('codex')).toBe('Codex');
+  expect(agentName('claude')).toBe('Claude');
 });

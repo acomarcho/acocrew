@@ -1,5 +1,5 @@
-// Suggestions shown while a word is being typed in a message box: what Claude can run after a `/`, and the
-// people of a thread after an `@` (see chat.tsx). Both use the same list and the same keys.
+// Suggestions shown while a word is being typed in a message box: what the agent can run after a `/` (and Codex's
+// skills after a `$`), and the people of a thread after an `@` (see chat.tsx). All use the same list and keys.
 import { COMMANDS_PATH, type Command } from '@acocrew/shared';
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { request } from './store';
@@ -21,15 +21,15 @@ export function useCommands(from?: string) {
 }
 
 // What to suggest for the `/name` that ends at the caret: where its slash is, and what fits, in the order
-// shown. Null when no `/name` is being typed or nothing fits.
-export function suggest(list: Command[], text: string, caret: number) {
+// shown. Null when no `/name` is being typed or nothing fits. With `skillMark`, a `$name` suggests skills only.
+export function suggest(list: Command[], text: string, caret: number, skillMark = false) {
   // A slash only starts a name at the start of a word, so a path or a link in the message suggests nothing.
-  const typed = /(^|\s)\/(\S*)$/.exec(text.slice(0, caret));
+  const typed = (skillMark ? /(^|\s)([/$])(\S*)$/ : /(^|\s)(\/)(\S*)$/).exec(text.slice(0, caret));
   if (!typed) return null;
   const start = typed.index + typed[1].length;
-  const word = typed[2].toLowerCase();
-  // Claude runs a command only when the message starts with it. A skill it also picks up from later on.
-  const first = !text.slice(0, start).trim();
+  const word = typed[3].toLowerCase();
+  // The agent runs a command only when the message starts with it. A skill it also picks up from later on.
+  const first = typed[2] === '/' && !text.slice(0, start).trim();
   const starts = (command: Command) => command.name.toLowerCase().startsWith(word);
   // Later in a message a slash is often just part of the words (`open /docs`), so there only a name that
   // starts with what was typed fits. At the start of a message a name that contains it fits too.
@@ -139,8 +139,9 @@ export function SuggestMenu<T>({ label, list: { menu, lit, setLit, pick }, name,
   );
 }
 
-// The list of what Claude can run.
-export function CommandMenu({ list }: { list: ReturnType<typeof useSuggestions<Command>> }) {
+// The list of what the agent can run. `write` is how a command is written in the message.
+type CommandMenuProps = { list: ReturnType<typeof useSuggestions<Command>>; write: (command: Command) => string };
+export function CommandMenu({ list, write }: CommandMenuProps) {
   return (
     <SuggestMenu
       label="Commands and skills"
@@ -151,7 +152,7 @@ export function CommandMenu({ list }: { list: ReturnType<typeof useSuggestions<C
       {(command) => (
         <>
           <span className="flex items-baseline gap-2 text-sm">
-            <span className="shrink-0 font-medium">/{command.name}</span>
+            <span className="shrink-0 font-medium">{write(command)}</span>
             <span className="min-w-0 truncate text-xs text-muted-foreground">{command.hint}</span>
           </span>
           <span className="block truncate text-xs text-muted-foreground">{command.description}</span>
