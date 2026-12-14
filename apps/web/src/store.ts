@@ -192,9 +192,9 @@ export const pinnedOf = (threads: Thread[]) =>
 
 const JSON_BODY = { 'content-type': 'application/json' };
 
-export async function request<T>(path: string, body?: unknown): Promise<T> {
+export async function request<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const post = { method: 'POST', body: JSON.stringify(body), headers: JSON_BODY };
-  const res = await fetch(path, body ? post : undefined);
+  const res = await fetch(path, { ...(body ? post : {}), signal });
   const data = await res.json();
   // The login has run out, or was ended from somewhere else. The app is told, and shows the login screen.
   if (res.status === 401) window.dispatchEvent(new Event(LOGGED_OUT));
@@ -241,6 +241,35 @@ const tell = (event: ClientEvent) => {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(event));
 };
 
+// Only keep small opening pages of settled threads. Every real open still subscribes and
+// checks the snapshot version in one server turn. A preview never subscribes, marks read or changes the screen.
+type Snapshot = Extract<ServerEvent, { type: 'items' }>;
+const previews = new Map<string, Snapshot>();
+const settled = (thread: Thread) => thread.status === 'done' || thread.status === 'failed';
+
+export function prefetchThread(thread: Thread) {
+  if (!settled(thread) || previews.has(thread.id) || useApp.getState().openId === thread.id) return;
+  tell({ type: 'open', threadId: thread.id, preview: true });
+}
+
+function receive(event: ServerEvent, size: number) {
+  if (event.type === 'hello') previews.clear();
+  if (event.type === 'thread-gone') previews.delete(event.id);
+  if (event.type === 'thread') previews.delete(event.thread.id);
+  if ('threadId' in event && event.type !== 'items') previews.delete(event.threadId);
+  if (event.type !== 'items') return dispatch(event);
+
+  const { threadId, preview } = event;
+  const state = useApp.getState();
+  previews.delete(threadId);
+  const thread = state.threads.find((t) => t.id === threadId);
+  if (event.version && thread && settled(thread) && size <= 512_000) {
+    previews.set(threadId, event);
+    if (previews.size > 12) previews.delete(previews.keys().next().value!);
+  }
+  if (!preview) dispatch(event);
+}
+
 // Everything the screens know comes down the WebSocket. Changes go up as plain requests.
 // `recheck` asks the server again whether the person is still logged in. Gives back what hangs up again,
 // which also forgets everything, so the next person to log in starts with nothing.
@@ -257,8 +286,9 @@ export function connect(recheck: () => Promise<unknown>) {
       if (openId) tell({ type: 'open', threadId: openId, from: items ? (itemsFrom ?? 0) : undefined });
     };
     ws.onmessage = (message) => {
+      if (stopped) return;
       const event: ServerEvent = JSON.parse(message.data);
-      dispatch(event);
+      receive(event, message.data.length);
       // A tag pops up, unless the person is looking at that thread right now.
       const { login, openId } = useApp.getState();
       const looking = event.type === 'chat' && event.threadId === openId && !document.hidden;
@@ -267,6 +297,7 @@ export function connect(recheck: () => Promise<unknown>) {
     };
     ws.onclose = () => {
       if (stopped) return;
+      previews.clear();
       dispatch({ type: 'offline' });
       // The server also hangs up on someone it logged out (a deleted account, a password reset).
       void recheck();
@@ -276,6 +307,7 @@ export function connect(recheck: () => Promise<unknown>) {
   open();
   return () => {
     stopped = true;
+    previews.clear();
     clearTimeout(retry);
     socket?.close();
     useApp.setState({ ...START, navOpen: false, tag: null });
@@ -283,8 +315,12 @@ export function connect(recheck: () => Promise<unknown>) {
 }
 
 export const openThread = (threadId: string) => {
-  dispatch({ type: 'open', threadId });
-  tell({ type: 'open', threadId });
+  const cached = previews.get(threadId);
+  useApp.setState((state) => {
+    const opened = reduce(state, { type: 'open', threadId });
+    return cached ? reduce(opened, cached) : opened;
+  });
+  tell({ type: 'open', threadId, known: cached?.version });
 };
 
 // The thread left the screen. Nothing is on screen until another one is opened, so what happens in this one
@@ -296,16 +332,18 @@ export const closeThread = () => {
 
 // Adds the page of rows before the ones the open thread has, for a reader who scrolled up to them. A page that
 // is on its way is not asked for again.
-let loading: number | null = null;
+const loading = new Set<string>();
 export async function loadOlder() {
   const { openId, itemsFrom: before } = useApp.getState();
-  if (!openId || before === null || before === loading) return;
-  loading = before;
+  if (!openId || before === null) return;
+  const key = `${openId}:${before}`;
+  if (loading.has(key)) return;
+  loading.add(key);
   try {
     const page = await request<Page>(`/api/threads/${openId}/items?before=${before}`);
     dispatch({ type: 'older', threadId: openId, before, ...page });
   } finally {
-    loading = null;
+    loading.delete(key);
   }
 }
 
@@ -329,6 +367,7 @@ export const sendChat = (threadId: string, text: string) => request(`/api/thread
 // The person has the open thread's chat in front of them, up to the message with this id. Like `markSeen`.
 // Said for everyone who looks, also someone the chat was not new to: it would be once they take part.
 export const markChatSeen = (threadId: string, id: number) => {
+  previews.delete(threadId);
   useApp.setState({ chatSeen: id });
   dispatch({ type: 'unread', unread: { [threadId]: { count: 0, tagged: false } } });
   request(`/api/threads/${threadId}/chats/seen`, { id }).catch(() => {});

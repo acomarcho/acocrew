@@ -56,6 +56,7 @@ import {
 import { CHECK_MS, nextRun, readSchedule, shown, type Stored } from './automations.ts';
 import { CODEX_DEFAULT_MODEL, COMPACT, type Codex } from './codex.ts';
 import {
+  aroundMessage,
   automationCols,
   canSee,
   channelCols,
@@ -68,9 +69,9 @@ import {
   listThreads,
   listUnread,
   loadChats,
-  loadItems,
+  loadPage,
   opening,
-  pageOf,
+  pageVersion,
   threadCols,
   type Db,
   type StoredThread,
@@ -84,6 +85,7 @@ import { openImages, type Images } from './images.ts';
 import { createProxy } from './proxy.ts';
 import { createRunner, type QueryFn } from './runner.ts';
 import { automations, channels, chats, events, seen, session as sessions, shares, threads, user } from './schema.ts';
+import { searchMessages } from './search.ts';
 import { firstLine } from './title.ts';
 import { threadTools } from './tools.ts';
 import { createUsage } from './usage.ts';
@@ -425,6 +427,11 @@ export async function createApp({
     return c.json({ ok: true });
   });
 
+  app.get('/api/channels/:id/search', (c) => {
+    c.header('Cache-Control', 'no-store');
+    return c.json(searchMessages(db, c.req.param('id'), c.get('user').id, c.req.query('q') ?? ''));
+  });
+
   const pendingCodexStarts = new Set<Promise<Thread | Refusal>>();
   const pendingWorktrees = new Set<string>();
   const worktreeInUse = (path: string) =>
@@ -709,11 +716,13 @@ export async function createApp({
     });
   });
 
-  // The rows of a thread before a time, for a reader who scrolled up to them (see `Page`).
+  // One page before a time for scrolling, or around a search match.
   app.get('/api/threads/:id/items', (c) => {
+    const around = Number(c.req.query('around'));
+    if (Number.isSafeInteger(around) && around > 0) return c.json(aroundMessage(db, c.get('thread').id, around));
     const before = Number(c.req.query('before'));
     if (!before) return c.json({ error: 'Needs the time to go back from.' }, 400);
-    return c.json(pageOf(loadItems(db, c.get('thread').id), before));
+    return c.json(loadPage(db, c.get('thread').id, before));
   });
 
   // A tool card as it is now, with what went in and out of it, for a reader who opened it.
@@ -1030,16 +1039,21 @@ export async function createApp({
       // The browser says which thread it is looking at. It is signed up for that thread's events and gets
       // how the thread is now (see `opening`) in the same step, so nothing can slip in between.
       onMessage(message, ws) {
-        const { threadId, from } = JSON.parse(String(message.data)) as ClientEvent;
+        const { threadId, from, preview, known } = JSON.parse(String(message.data)) as ClientEvent;
         const { id } = c.get('user');
-        if (!findThread(threadId, id)) return;
-        hub.open(ws, threadId);
-        const page = opening(
-          [...loadItems(db, threadId), ...runner.live(threadId)],
-          typeof from === 'number' ? from : undefined,
-        );
-        const chat = { chats: loadChats(db, threadId), chatSeen: chatSeen(db, id, threadId) };
-        hub.send(ws, { type: 'items', threadId, ...page, ...chat });
+        const thread = findThread(threadId, id);
+        if (!thread) return;
+        if (!preview) hub.open(ws, threadId);
+        const live = runner.live(threadId);
+        const seen = chatSeen(db, id, threadId);
+        // Only a settled, last-page snapshot can be reused. Subscribe first, then skip resending
+        // it if neither append-only log nor this person's chat read position has changed.
+        const settled = thread.status === 'done' || thread.status === 'failed';
+        const version = settled && !live.length && from === undefined ? pageVersion(db, threadId, seen) : undefined;
+        if (version && version === known) return;
+        const page = opening(db, threadId, live, typeof from === 'number' ? from : undefined);
+        const chat = { chats: loadChats(db, threadId), chatSeen: seen };
+        hub.send(ws, { type: 'items', threadId, preview, version, ...page, ...chat });
       },
       onClose: (_, ws) => void hub.remove(ws),
     })),

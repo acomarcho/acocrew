@@ -22,6 +22,7 @@ import {
 } from '@acocrew/shared';
 import { Link, useNavigate } from '@tanstack/react-router';
 import {
+  memo,
   useEffect,
   useEffectEvent,
   useId,
@@ -90,6 +91,7 @@ import {
   logOut,
   needsYou,
   pinThread,
+  prefetchThread,
   reconnectMcp,
   renameThread,
   request,
@@ -630,6 +632,7 @@ type ComposerProps = {
   // Given while Claude is doing something that can be stopped.
   onStop?: () => void;
   autoFocus?: boolean;
+  onFocus?: () => void;
   // The send button says this word instead of showing an arrow.
   sendLabel?: string;
 };
@@ -660,6 +663,7 @@ export function Composer({
   noAttachments,
   onStop,
   autoFocus,
+  onFocus,
   sendLabel,
 }: ComposerProps) {
   const { text } = value;
@@ -778,6 +782,7 @@ export function Composer({
       <textarea
         ref={box}
         autoFocus={autoFocus}
+        onFocus={onFocus}
         value={text}
         placeholder={placeholder}
         onChange={(e) => {
@@ -1079,8 +1084,13 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
 }
 
 // A moment as a short date and time.
-export const when = (at: number) =>
-  new Date(at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+const moment = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+});
+export const when = (at: number) => moment.format(at);
 
 // Pins the thread to the top of the list for everyone, or unpins it. Big enough for a finger.
 export function PinButton({ thread, className = '' }: { thread: Thread; className?: string }) {
@@ -1221,12 +1231,11 @@ type ThreadRowProps = {
 
 // One thread in the list. A thread that needs this person stands out. The others stay calm: one that Claude
 // is busy in says for how long, and one with nothing new only keeps a hollow dot.
-export function ThreadRow({ thread: t, picked, onPick }: ThreadRowProps) {
-  const seen = useApp((state) => state.seen);
+export const ThreadRow = memo(function ThreadRow({ thread: t, picked, onPick }: ThreadRowProps) {
   const me = useMe();
   const unread = useApp((state) => state.unread[t.id]);
   // Claude's side needs this person. A tag in the chat makes the row stand out the same way.
-  const flagged = needsYou(t, seen, me.id);
+  const flagged = useApp((state) => needsYou(t, state.seen, me.id));
   const loud = flagged || unread?.tagged;
   const calm = !flagged && !t.since;
   const stopped = t.status === 'done' || t.status === 'failed';
@@ -1239,6 +1248,8 @@ export function ThreadRow({ thread: t, picked, onPick }: ThreadRowProps) {
   // done to a row then.
   const picking = picked !== undefined;
   const swipes = mine && !picking;
+  const hover = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(hover.current), [t.id]);
   // It stays on while picking, where a long press ticks like a tap: the click that ends the press that started
   // the picking must not take the tick off again.
   const press = useLongPress(mine && onPick ? () => onPick(t.id) : undefined);
@@ -1255,6 +1266,13 @@ export function ThreadRow({ thread: t, picked, onPick }: ThreadRowProps) {
         to="/c/$channelId/t/$threadId"
         params={{ channelId: t.channelId, threadId: t.id }}
         {...press}
+        onMouseEnter={() => {
+          if (!picking) hover.current = setTimeout(() => prefetchThread(t), 60);
+        }}
+        onMouseLeave={() => clearTimeout(hover.current)}
+        onFocus={(e) => {
+          if (!picking && e.currentTarget.matches(':focus-visible')) prefetchThread(t);
+        }}
         onClick={(e) => {
           if (!picking) return;
           e.preventDefault();
@@ -1352,7 +1370,7 @@ export function ThreadRow({ thread: t, picked, onPick }: ThreadRowProps) {
       {deleting && <DeleteThreads threads={[t]} onClose={() => setDeleting(false)} />}
     </div>
   );
-}
+});
 
 const BUTTON = 'rounded-md border border-border px-3 py-1.5 text-sm font-medium hover:bg-muted disabled:opacity-50';
 export const DANGER =

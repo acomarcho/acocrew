@@ -14,7 +14,7 @@ import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { CODEX_DEFAULT_MODEL } from './codex.ts';
-import { canSee, loadItems, threadCols, type Db, type StoredThread } from './db.ts';
+import { canSee, lastMessages, threadCols, type Db, type StoredThread } from './db.ts';
 import { listPlaces } from './git.ts';
 import { channels, threads } from './schema.ts';
 
@@ -148,10 +148,7 @@ export function threadTools(threadId: string, { db, start, send }: ThreadOps) {
         async ({ id, last }) => {
           const found = find(id);
           if (!found) return notFound;
-          const messages = loadItems(db, found.id).flatMap((item) =>
-            item.kind === 'message' ? [{ by: item.by, text: item.text }] : [],
-          );
-          return answer({ ...shown(found), messages: messages.slice(-last) });
+          return answer({ ...shown(found), messages: lastMessages(db, found.id, last) });
         },
       ),
       tool(

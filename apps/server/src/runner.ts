@@ -23,7 +23,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { CodexTeardownError, type CodexTurn } from './codex.ts';
-import { loadItems, saveItem, threadCols, type Db, type StoredThread } from './db.ts';
+import { ongoingItems, saveItem, threadCols, titleMessages, type Db, type StoredThread } from './db.ts';
 import { branchOf } from './git.ts';
 import type { Hub } from './hub.ts';
 import type { Files } from './files.ts';
@@ -242,7 +242,7 @@ export function createRunner(
 
   // Tools that never finished are marked failed, and `closing` says why.
   function cutShort(threadId: string, closing: (wasOpen: boolean) => Item | false) {
-    const open = loadItems(db, threadId).filter((item) => item.kind === 'tool' && !item.done) as Tool[];
+    const open = ongoingItems(db, threadId).filter((item) => item.kind === 'tool' && !item.done) as Tool[];
     for (const item of open) addItem(threadId, { ...item, done: true, failed: true, endAt: nextAt() });
     const last = closing(open.length > 0);
     if (last) addItem(threadId, last);
@@ -280,7 +280,7 @@ export function createRunner(
     const { login, ...launch } = options;
     const { path, repo, sessionId } = folderAndSession(threadId);
     const folder = path ?? repo;
-    const before = loadItems(db, threadId).find((item) => item.kind === 'todos');
+    const before = ongoingItems(db, threadId).find((item) => item.kind === 'todos');
     const input = queue<SDKUserMessage>();
     let session!: Session;
     // Started the way the SDK would, only so that we see when the process has really exited. One that could not
@@ -774,13 +774,7 @@ export function createRunner(
     // Names the thread after its first messages, people's and Claude's, and gives back the name. Null when that
     // did not work out: the thread keeps the name it has. Getting a name is not news.
     async name(threadId: string) {
-      const said = loadItems(db, threadId)
-        .flatMap((item) =>
-          item.kind === 'message' && item.by !== 'codex' && !item.parent && item.text
-            ? [{ by: item.by, text: item.text }]
-            : [],
-        )
-        .slice(0, TITLE_MESSAGES);
+      const said = titleMessages(db, threadId, TITLE_MESSAGES);
       if (!said.length) return null;
       const title = await inferTitle(query, said).catch((err) => void console.error('Could not name the thread:', err));
       if (title) setThread(threadId, { title }, false);

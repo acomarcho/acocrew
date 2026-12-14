@@ -1,7 +1,7 @@
 import type { Chat, Item, Person, Thread } from '@acocrew/shared';
 import { tagsIn } from '@acocrew/shared';
 import { expect, test } from 'vite-plus/test';
-import { byDay, dayLabel, follows, peopleOf, suggestPeople, timeline } from './chat';
+import { byDay, dayLabel, follows, messageHash, messageTarget, peopleOf, suggestPeople, timeline } from './chat';
 
 const person = (name: string, username: string | null = name.toLowerCase()): Person => ({
   id: username ?? name,
@@ -209,4 +209,14 @@ test('a thread loaded from some time on shows nothing from before it, chat inclu
   const at = (rows: { at: number }[]) => rows.map((row) => row.at);
   expect(at(timeline(items, chats, 'all', 100))).toEqual([100, 200, 300]);
   expect(at(timeline(items, chats, 'all'))).toEqual([5, 50, 100, 200, 300]);
+});
+
+test('a search link distinguishes chats and messages at the same time, including ids with punctuation', () => {
+  const hash = messageHash(123, 'a-b/c#d', false);
+  expect(hash).toBe('message-item-123-a-b%2Fc%23d');
+  expect(messageTarget(hash)).toEqual({ hash, at: 123 });
+  expect(messageHash(123, 1, true)).not.toBe(messageHash(123, '1', false));
+  for (const invalid of ['', 'message', 'message-chat-bad-1', 'message-item-0-1', 'message-chat-123-']) {
+    expect(messageTarget(invalid)).toBeNull();
+  }
 });

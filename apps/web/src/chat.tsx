@@ -12,6 +12,18 @@ import { agentName, Avatar, BOX, SEND_KEYS, sends } from './ui';
 export type Entry = Item | ({ kind: 'chat' } & Chat);
 export type Show = 'all' | 'claude' | 'people';
 
+// Timeline items and people-only chats have separate ids. The time locates the page even for a chat.
+export const messageHash = (at: number, id: string | number, chat: boolean) =>
+  `message-${chat ? 'chat' : 'item'}-${at}-${encodeURIComponent(id)}`;
+
+export function messageTarget(hash: string) {
+  const [prefix, kind, time, id] = hash.split('-', 4);
+  const at = Number(time);
+  if (prefix !== 'message' || (kind !== 'item' && kind !== 'chat') || !id || !Number.isSafeInteger(at) || at <= 0)
+    return null;
+  return { hash, at };
+}
+
 // Everything in a thread in the order it happened: what was said to and done by Claude, with what people wrote
 // to each other in between. `show` leaves one of the two out. Only from the time `from` on, when the thread is
 // loaded from there: anything from before would sit above rows still to come.

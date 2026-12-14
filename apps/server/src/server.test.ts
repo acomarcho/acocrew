@@ -15,6 +15,8 @@ import {
   type Answer,
   type Automation,
   type Channel,
+  type ClientEvent,
+  type HistoryPage,
   type Chat,
   type Command,
   type FolderList,
@@ -504,6 +506,7 @@ async function connect() {
     // Settles once the server has cut this tab off.
     closed: new Promise<void>((resolve) => socket.once('close', () => resolve())),
     items,
+    send: (event: ClientEvent) => socket.send(JSON.stringify(event)),
     // Opens a thread and waits for everything in it so far.
     async open(threadId: string, from?: number) {
       socket.send(JSON.stringify({ type: 'open', threadId, from }));
@@ -1372,6 +1375,65 @@ test('a long thread opens with its last 100 rows, and the ones before come a pag
   expect(whole.from).toBeNull();
   // The to-do list and the background card came with the opening and with the last page.
   expect(whole.items).toHaveLength(opened.items.length + second.items.length + last.items.length - 2);
+});
+
+test('a search result lands on its own page with context, even far above the opening page', async () => {
+  const { thread, start } = await longThread();
+  const url = `/api/channels/${thread.channelId}/search?q=make%20not`;
+  const result = await ask(url);
+  expect(result.headers.get('cache-control')).toBe('no-store');
+  expect(await result.json()).toContainEqual(
+    expect.objectContaining({ threadId: thread.id, by: 'user', snippet: 'make notes' }),
+  );
+  const around = (at: number) => ask(`/api/threads/${thread.id}/items?around=${at}`);
+  const first = (await (await around(start + 501)).json()) as HistoryPage;
+  expect(first.items.find((item) => item.id === 'step-50-b')).toMatchObject({ parent: 'tool-50' });
+  expect(first.items.some((item) => item.id === 'tool-249')).toBe(false);
+  expect(first.until).toBe(start + 750);
+  const next = (await (await around(first.until!)).json()) as HistoryPage;
+  expect(next.items.some((item) => item.id === 'tool-75')).toBe(true);
+  expect(next.until).toBeGreaterThan(first.until!);
+
+  const jordan = await teammate('jordan');
+  await as(jordan.cookie, async () => {
+    expect(await (await ask(url)).json()).toEqual([]);
+    expect((await around(start)).status).toBe(404);
+  });
+  cookie = '';
+  expect((await ask(url)).status).toBe(401);
+});
+
+test('previews leave the subscription alone, and an unchanged open subscribes without resending the page', async () => {
+  const tab = await connect();
+  const first = await startThread('make notes');
+  await tab.status(first.id, 'done');
+  const [second] = db
+    .insert(threads)
+    .values({ ...db.select().from(threads).where(eq(threads.id, first.id)).get()!, id: 'second' })
+    .returning()
+    .all();
+  await tab.open(first.id);
+  tab.send({ type: 'open', threadId: second.id, preview: true });
+  const preview = await tab.until('items');
+  expect(preview).toMatchObject({ threadId: second.id, preview: true, version: expect.any(String) });
+  // A fresh tab can subscribe with only the version it got by hovering. The next preview
+  // serves as a barrier so there's no sleep to check for a missing response.
+  const fresh = await connect();
+  fresh.send({ type: 'open', threadId: first.id, preview: true });
+  const known = (await fresh.until('items')).version;
+  expect(known).toBeTruthy();
+  fresh.send({ type: 'open', threadId: first.id, known });
+  fresh.send({ type: 'open', threadId: second.id, preview: true });
+  expect((await fresh.until('items')).threadId).toBe(second.id);
+  await say(first, 'what is in them?');
+  await Promise.all([tab.status(first.id, 'done'), fresh.status(first.id, 'done')]);
+  for (const client of [tab, fresh]) expect(client.screen(first.id)).toContain('message: what is in them?');
+  fresh.send({ type: 'open', threadId: first.id, known });
+  const changed = await fresh.until('items');
+  expect(changed.version).not.toBe(known);
+  await write(first, 'new chat');
+  fresh.send({ type: 'open', threadId: first.id, known: changed.version });
+  expect((await fresh.until('items')).chats).toMatchObject([{ text: 'new chat' }]);
 });
 
 test('opening a card gets what went in and out of it, for people who see the thread only', async () => {
