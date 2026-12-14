@@ -31,6 +31,7 @@ import {
   type UsageStats,
   type Seen,
   type ServerEvent,
+  type SetupStage,
   type Temporary,
   type Thread,
   type Unread,
@@ -38,7 +39,10 @@ import {
 } from '@acocrew/shared';
 import { create } from 'zustand';
 
+export type Setup = { startedAt: number; stage?: SetupStage } | { error: string };
+
 type State = {
+  setups: Record<string, Setup>;
   // False until the server has sent the channels and threads.
   ready: boolean;
   online: boolean;
@@ -83,6 +87,7 @@ type Action =
   | ({ type: 'older'; threadId: string; before: number } & Page);
 
 export const START: State = {
+  setups: {},
   ready: false,
   online: false,
   channels: [],
@@ -113,6 +118,12 @@ export function reduce(state: State, action: Action): State {
     case 'hello': {
       const { type: _, ...lists } = action;
       return { ...state, ready: true, online: true, ...lists };
+    }
+    case 'setup': {
+      const setup = state.setups[action.draftId];
+      // A socket update can arrive after the POST finished, or in a different tab.
+      if (!setup || 'error' in setup) return state;
+      return { ...state, setups: { ...state.setups, [action.draftId]: { ...setup, stage: action.stage } } };
     }
     case 'offline':
       return { ...state, online: false };
@@ -389,10 +400,29 @@ export const orderChannels = (ids: string[]) => {
   request('/api/channels/order', { ids }).catch(() => dispatch({ type: 'order', ids: before }));
 };
 
-export const createThread = async (body: NewThread) => {
-  const thread = await request<Thread>('/api/threads', body);
-  dispatch({ type: 'thread', thread });
-  return thread;
+export const clearSetup = (draftId: string) =>
+  useApp.setState((state) => {
+    const setups = { ...state.setups };
+    delete setups[draftId];
+    return { setups };
+  });
+
+export const createThread = async (draftId: string, body: NewThread) => {
+  const current = useApp.getState().setups[draftId];
+  if (current && 'startedAt' in current) return;
+  const setSetup = (setup: Setup) => useApp.setState((state) => ({ setups: { ...state.setups, [draftId]: setup } }));
+  setSetup({ startedAt: Date.now() });
+  try {
+    const thread = await request<Thread>('/api/threads', { ...body, draftId });
+    // Logging out clears all starts. A later response must not reach the next account.
+    if (!useApp.getState().setups[draftId]) return;
+    dispatch({ type: 'thread', thread });
+    clearSetup(draftId);
+    return thread;
+  } catch (err) {
+    if (useApp.getState().setups[draftId])
+      setSetup({ error: err instanceof Error ? err.message : 'Could not start thread.' });
+  }
 };
 
 // Makes an automation, or with an `id` changes that one (`on` says whether it stays switched on).

@@ -13,6 +13,7 @@ import {
   type McpServer,
   type Model,
   type NewMessage,
+  type NewThread as ThreadRequest,
   type Person,
   type Places,
   type Status,
@@ -20,7 +21,7 @@ import {
   type Unread,
   type Visibility,
 } from '@acocrew/shared';
-import { Link, useNavigate } from '@tanstack/react-router';
+import { Link, useRouter, type RouterHistory } from '@tanstack/react-router';
 import {
   memo,
   useEffect,
@@ -84,7 +85,9 @@ import {
 } from './drafts';
 import { imageUrl, uploadFile, uploadImage } from './images';
 import {
+  clearSetup,
   createThread,
+  type Setup,
   deleteThread,
   githubChoices,
   loadGithub,
@@ -619,6 +622,7 @@ type ComposerProps = {
   onSettings?: (settings: Settings) => void;
   agent?: Thread['agent'];
   blocked?: boolean;
+  clearOnSend?: boolean;
   // Gets the settings as they will run: fitted to the model, as the pickers show them.
   onSend: (message: Box, settings: Settings) => Promise<unknown>;
   // What Claude can run, suggested while a `/name` is being typed.
@@ -656,6 +660,7 @@ export function Composer({
   onSettings,
   agent = 'claude',
   blocked,
+  clearOnSend = true,
   onSend,
   commands,
   canSendEmpty,
@@ -736,11 +741,12 @@ export function Composer({
     setError('');
     try {
       await onSend({ text: clean, images, files }, fitted);
-      onChange((value) => ({
-        text: '',
-        images: value.images.filter((id) => !images.includes(id)),
-        files: value.files.filter((id) => !files.includes(id)),
-      }));
+      if (clearOnSend)
+        onChange((value) => ({
+          text: '',
+          images: value.images.filter((id) => !images.includes(id)),
+          files: value.files.filter((id) => !files.includes(id)),
+        }));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not send.');
     }
@@ -968,12 +974,55 @@ export const branchOption = ({ name, remote }: Places['branches'][number]) => ({
   hint: remote ? `On ${remote}. The newest commit is fetched first` : 'On this machine',
 });
 
+// Only return a destination if the sender stayed here. Leaving and coming back also cancels the redirect.
+export async function startFromDraft(history: RouterHistory, draftId: string, body: ThreadRequest) {
+  let follow = true;
+  const leave = () => {
+    follow = false;
+  };
+  const unsubscribe = history.subscribe(leave);
+  document.addEventListener('visibilitychange', leave);
+  try {
+    const thread = await createThread(draftId, body);
+    if (!thread) return;
+    const draft = draftOf(draftId);
+    // Another browser tab may have changed the draft while Git was busy.
+    if (
+      draft.text.trim() === body.text &&
+      JSON.stringify(draft.images) === JSON.stringify(body.images) &&
+      JSON.stringify(draft.files) === JSON.stringify(body.files)
+    )
+      dropDraft(draftId);
+    if (follow && !document.hidden) return thread;
+  } finally {
+    unsubscribe();
+    document.removeEventListener('visibilitychange', leave);
+  }
+}
+
+function SetupProgress({ setup }: { setup: Extract<Setup, { startedAt: number }> }) {
+  const label =
+    setup.stage === 'fetch'
+      ? 'Fetching latest changes'
+      : setup.stage === 'worktree'
+        ? 'Creating worktree'
+        : 'Starting thread';
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <LoaderCircle size={13} className="animate-spin" />
+      <span role="status">{label}</span>
+      <Elapsed from={setup.startedAt} label="·" />
+    </span>
+  );
+}
+
 // The only way to post in a channel: start a thread. `title` goes where "Start a thread" would be.
 // Everything typed and picked is kept as the draft `draftId`, so it is still there when the person comes back.
 type NewThreadProps = { channel: Channel; draftId: string; title?: ReactNode };
 export function NewThread({ channel, draftId, title }: NewThreadProps) {
   const threads = useApp((state) => state.threads);
-  const navigate = useNavigate();
+  const router = useRouter();
+  const setup = useApp((state) => state.setups[draftId]);
   const channelId = channel.id;
   const draft = useDraft(draftId);
   const edit = (patch: Partial<Draft>) => editDraft(draftId, { channelId, ...patch });
@@ -1005,6 +1054,21 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
   const path = pickOf(worktrees, draft.path);
   const fresh = place === 'new';
   const list = fresh ? branches : worktrees;
+  if (setup && 'startedAt' in setup)
+    return (
+      <div className="space-y-3 rounded-xl border border-border bg-card p-4">
+        <p className="truncate font-medium">
+          {draft.text || 'New thread'} in #{channel.name}
+        </p>
+        <SetupProgress setup={setup} />
+        <p className="text-sm text-muted-foreground">
+          You can switch threads. {agentName(agent)} will start automatically when setup finishes.
+        </p>
+        <Link className="text-sm text-primary hover:underline" to="/c/$channelId" params={{ channelId }}>
+          Back to threads
+        </Link>
+      </div>
+    );
   return (
     <div>
       {title ?? <h2 className="text-xl font-bold">Start a thread</h2>}
@@ -1062,7 +1126,13 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
           </button>
         </p>
       )}
+      {setup && (
+        <p role="alert" className="mb-2 text-sm text-red-600">
+          {setup.error}
+        </p>
+      )}
       <Composer
+        clearOnSend={false}
         autoFocus
         agent={agent}
         blocked={codex && !codexReady}
@@ -1074,9 +1144,14 @@ export function NewThread({ channel, draftId, title }: NewThreadProps) {
         commands={commands}
         onSend={async (message, settings) => {
           const where = fresh ? { from } : { path };
-          const thread = await createThread({ channelId, visibility, ...where, ...message, ...settings, agent });
-          if (codex) dropDraft(draftId);
-          void navigate({ to: '/c/$channelId/t/$threadId', params: { channelId, threadId: thread.id }, replace: true });
+          const body = { channelId, visibility, ...where, ...message, ...settings, agent };
+          const thread = await startFromDraft(router.history, draftId, body);
+          if (thread)
+            void router.navigate({
+              to: '/c/$channelId/t/$threadId',
+              params: { channelId, threadId: thread.id },
+              replace: true,
+            });
         }}
       />
     </div>
@@ -1615,36 +1690,46 @@ export function Section({ title, count, startFolded = false, short, action, chil
 // left, and its button throws it away.
 export function DraftRows({ channelId }: { channelId: string }) {
   const drafts = useDrafts((state) => state.drafts);
-  return draftsIn(drafts, channelId).map(([id, draft]) => (
-    <div key={id} className="relative">
-      <Link
-        to="/c/$channelId/new/{-$draftId}"
-        params={{ channelId, draftId: id }}
-        className="block border-b border-border py-3 pr-12 pl-3.5 hover:bg-muted"
-        activeProps={{ className: 'bg-muted' }}
-      >
-        <span className="flex items-center gap-2">
-          <SquarePen size={13} className="shrink-0 text-amber-600" />
-          <span className="min-w-0 flex-1 truncate font-medium">
-            {draft.text.trim().split('\n')[0] || 'New thread'}
+  const setups = useApp((state) => state.setups);
+  return draftsIn(drafts, channelId).map(([id, draft]) => {
+    const setup = setups[id];
+    const pending = setup && 'startedAt' in setup;
+    return (
+      <div key={id} className="relative">
+        <Link
+          to="/c/$channelId/new/{-$draftId}"
+          params={{ channelId, draftId: id }}
+          className="block border-b border-border py-3 pr-12 pl-3.5 hover:bg-muted"
+          activeProps={{ className: 'bg-muted' }}
+        >
+          <span className="flex items-center gap-2">
+            <SquarePen size={13} className="shrink-0 text-amber-600" />
+            <span className="min-w-0 flex-1 truncate font-medium">
+              {draft.text.trim().split('\n')[0] || 'New thread'}
+            </span>
           </span>
-        </span>
-        <span className="mt-1.5 block text-xs text-muted-foreground">
-          Not sent yet
-          {attachedTo(draft) > 0 && ` · ${attachedTo(draft)} attached`}
-        </span>
-      </Link>
-      <button
-        type="button"
-        aria-label="Discard draft"
-        title="Discard draft"
-        onClick={() => dropDraft(id)}
-        className="absolute top-1 right-1.5 grid size-9 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-      >
-        <X size={16} />
-      </button>
-    </div>
-  ));
+          <span className="mt-1.5 block text-xs text-muted-foreground">
+            {pending ? <SetupProgress setup={setup} /> : setup ? 'Setup failed · Open to retry' : 'Not sent yet'}
+            {!pending && attachedTo(draft) > 0 && ` · ${attachedTo(draft)} attached`}
+          </span>
+        </Link>
+        {!pending && (
+          <button
+            type="button"
+            aria-label="Discard draft"
+            title="Discard draft"
+            onClick={() => {
+              clearSetup(id);
+              dropDraft(id);
+            }}
+            className="absolute top-1 right-1.5 grid size-9 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            <X size={16} />
+          </button>
+        )}
+      </div>
+    );
+  });
 }
 
 // A box on top of the page that has to be answered before anything else. It closes with its own buttons only.

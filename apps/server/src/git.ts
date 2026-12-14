@@ -1,4 +1,4 @@
-import type { Places } from '@acocrew/shared';
+import type { Places, SetupStage } from '@acocrew/shared';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -53,9 +53,19 @@ export async function listPlaces(repo: string): Promise<Places> {
 
 // Makes a new working copy of the repository in `path`, on a new branch that starts from `from`.
 // A branch kept on a remote is fetched first, so the copy starts from the newest commit there.
-export async function addWorktree(repo: string, path: string, branch: string, from: Places['branches'][number]) {
+export async function addWorktree(
+  repo: string,
+  path: string,
+  branch: string,
+  from: Places['branches'][number],
+  progress?: (stage: SetupStage) => void,
+) {
   // Asked for by its full name, so git cannot take it for a tag of the same name, or for an option.
-  if (from.remote) await git(repo, 'fetch', from.remote, `refs/heads/${from.name.slice(from.remote.length + 1)}`);
+  if (from.remote) {
+    progress?.('fetch');
+    await git(repo, 'fetch', from.remote, `refs/heads/${from.name.slice(from.remote.length + 1)}`);
+  }
+  progress?.('worktree');
   // Without `--no-track`, a push from the new branch would aim at the branch it started from.
   await git(repo, 'worktree', 'add', '--no-track', '-b', branch, path, from.name);
 }
