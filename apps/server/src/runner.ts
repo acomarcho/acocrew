@@ -22,7 +22,7 @@ import { eq, isNull, ne } from 'drizzle-orm';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { CodexTeardownError, type CodexTurn } from './codex.ts';
+import { COMPACT, CodexTeardownError, type CodexTurn } from './codex.ts';
 import { ongoingItems, saveItem, threadCols, titleMessages, type Db, type StoredThread } from './db.ts';
 import { branchOf } from './git.ts';
 import type { Hub } from './hub.ts';
@@ -83,9 +83,12 @@ type Session = {
   idle?: NodeJS.Timeout;
 };
 
-// One queue per Codex thread. Each turn gets its own child; its teardown must finish before the next turn.
+// One child per turn. Follow-ups need its native turn ID before they can steer it.
 type CodexSession = {
-  input: NewMessage[];
+  access: Access;
+  compact: boolean;
+  starting: NewMessage[];
+  steer?: (message: NewMessage) => void;
   abort: AbortController;
   run: Promise<void>;
   live: Map<string, Item>;
@@ -502,87 +505,90 @@ export function createRunner(
     return true;
   }
 
-  async function runCodex(threadId: string, session: CodexSession, runTurn: CodexTurn) {
+  async function runCodex(threadId: string, session: CodexSession, runTurn: CodexTurn, message: NewMessage) {
     const { signal } = session.abort;
     try {
-      while (!signal.aborted && session.input.length) {
-        const {
-          text,
-          images: imageIds,
-          files: fileIds,
-          model,
-          effort,
-          serviceTier = null,
-          access,
-        } = session.input.shift()!;
-        const { path, repo, sessionId, pendingRollout } = folderAndSession(threadId);
-        const folder = path ?? repo;
-        const result = await runTurn({
-          cwd: folder,
-          sessionId,
-          pendingRollout,
-          text: withFiles(text, fileIds, folder),
-          images: imageIds.map((id) => {
-            const { type, file } = images.find(id)!;
-            return `data:${type};base64,${readFileSync(file, 'base64')}`;
-          }),
-          model,
-          effort,
-          serviceTier,
-          access,
-          signal,
-          onUsage(used, window) {
-            setThread(threadId, { contextUsed: used, contextWindow: window }, false);
-          },
-          onSession(id, pendingRollout) {
-            db.update(threads)
-              .set({ sessionId: id, codexPendingRollout: pendingRollout ?? null })
-              .where(eq(threads.id, threadId))
-              .run();
-          },
-          onItem(item, save) {
-            if (signal.aborted) return;
-            if (save) {
-              session.live.delete(item.id);
-              addItem(threadId, item);
-              if (item.kind === 'tool' && item.done) answerCodex(threadId, session, item.id, null);
-            } else {
-              const prior = session.live.get(item.id);
-              session.live.set(item.id, item);
-              if (item.kind === 'message' && prior?.kind === 'message' && item.text.startsWith(prior.text)) {
-                hub.toThread(threadId, {
-                  type: 'delta',
-                  itemId: item.id,
-                  text: item.text.slice(prior.text.length),
-                  threadId,
-                });
-              } else {
-                hub.toThread(threadId, { type: 'item', item, threadId });
-              }
+      const { model, effort, serviceTier = null, access } = message;
+      const { path, repo, sessionId, pendingRollout } = folderAndSession(threadId);
+      const folder = path ?? repo;
+      const input = ({ text, images: imageIds, files: fileIds }: NewMessage) => ({
+        text: withFiles(text, fileIds, folder),
+        images: imageIds.map((id) => {
+          const { type, file } = images.find(id)!;
+          return `data:${type};base64,${readFileSync(file, 'base64')}`;
+        }),
+      });
+      const result = await runTurn({
+        cwd: folder,
+        sessionId,
+        pendingRollout,
+        ...input(message),
+        model,
+        effort,
+        serviceTier,
+        access,
+        signal,
+        onSteerReady(steer) {
+          session.steer = async (next) => {
+            try {
+              await steer(input(next));
+            } catch (error) {
+              if (!signal.aborted)
+                addItem(threadId, note('error', `Could not confirm delivery of your follow-up. ${String(error)}`));
             }
-          },
-          onApproval(item) {
-            if (signal.aborted) return Promise.resolve(null);
-            return new Promise((resolve) => {
-              session.asks.set(item.id, resolve);
-              session.since = null;
-              addItem(threadId, item);
-              setThread(threadId, { status: 'needs' });
-            });
-          },
-        });
-        if (signal.aborted) return;
-        savePartial(threadId, session);
-        if (result === 'interrupted') {
-          cutShort(threadId, () => note('notice', `Stopped.${dropped(session)}`));
-          break;
-        }
+          };
+          for (const next of session.starting.splice(0)) session.steer(next);
+        },
+        onUsage(used, window) {
+          setThread(threadId, { contextUsed: used, contextWindow: window }, false);
+        },
+        onSession(id, pendingRollout) {
+          db.update(threads)
+            .set({ sessionId: id, codexPendingRollout: pendingRollout ?? null })
+            .where(eq(threads.id, threadId))
+            .run();
+        },
+        onItem(item, save) {
+          if (signal.aborted) return;
+          if (save) {
+            session.live.delete(item.id);
+            addItem(threadId, item);
+            if (item.kind === 'tool' && item.done) answerCodex(threadId, session, item.id, null);
+          } else {
+            const prior = session.live.get(item.id);
+            session.live.set(item.id, item);
+            if (item.kind === 'message' && prior?.kind === 'message' && item.text.startsWith(prior.text)) {
+              hub.toThread(threadId, {
+                type: 'delta',
+                itemId: item.id,
+                text: item.text.slice(prior.text.length),
+                threadId,
+              });
+            } else {
+              hub.toThread(threadId, { type: 'item', item, threadId });
+            }
+          }
+        },
+        onApproval(item) {
+          if (signal.aborted) return Promise.resolve(null);
+          return new Promise((resolve) => {
+            session.asks.set(item.id, resolve);
+            session.since = null;
+            addItem(threadId, item);
+            setThread(threadId, { status: 'needs' });
+          });
+        },
+      });
+      if (signal.aborted) return;
+      savePartial(threadId, session);
+      if (result === 'interrupted') {
+        cutShort(threadId, () => note('notice', `Stopped.${dropped(session)}`));
+      } else {
+        if (session.starting.length) addItem(threadId, note('error', dropped(session).trim()));
         void noteBranch(threadId);
       }
-      if (!signal.aborted) {
-        session.since = null;
-        setThread(threadId, { status: 'done' });
-      }
+      session.since = null;
+      setThread(threadId, { status: 'done' });
     } catch (err) {
       if (err instanceof CodexTeardownError) session.teardownError = err;
       if (signal.aborted) throw err;
@@ -598,16 +604,17 @@ export function createRunner(
   }
 
   function dropped(session: CodexSession) {
-    const count = session.input.length;
+    const count = session.starting.length;
     return count
-      ? ` ${count} queued ${count === 1 ? 'message was' : 'messages were'} not sent. Send again to continue.`
+      ? ` ${count} follow-up ${count === 1 ? 'message was' : 'messages were'} not sent. Send again to continue.`
       : '';
   }
 
   function sendCodex(threadId: string, message: NewMessage) {
     const current = codexSessions.get(threadId);
     if (current) {
-      current.input.push(message);
+      if (current.steer) current.steer(message);
+      else current.starting.push(message);
       setThread(threadId, {});
       return;
     }
@@ -617,7 +624,9 @@ export function createRunner(
       return;
     }
     const session: CodexSession = {
-      input: [message],
+      access: message.access,
+      compact: message.text === COMPACT,
+      starting: [],
       abort: new AbortController(),
       run: Promise.resolve(),
       live: new Map(),
@@ -626,7 +635,7 @@ export function createRunner(
     };
     codexSessions.set(threadId, session);
     setThread(threadId, { status: 'working' });
-    session.run = runCodex(threadId, session, codex);
+    session.run = runCodex(threadId, session, codex, message);
   }
 
   async function stopCodex(threadId: string, session: CodexSession, showNotice: boolean) {
@@ -832,9 +841,15 @@ export function createRunner(
       return Promise.allSettled([...codexSessions].map(([id, session]) => stopCodex(id, session, false)));
     },
     codexClosing: () => codexClosing,
-    codexStopReason(threadId: string) {
+    codexSendError(threadId: string, message: NewMessage) {
       const session = codexSessions.get(threadId);
-      return session?.teardownError?.message ?? (session?.abort.signal.aborted ? 'Codex is still stopping.' : null);
+      if (!session) return;
+      if (session.teardownError) return session.teardownError.message;
+      if (session.abort.signal.aborted) return 'Codex is still stopping.';
+      if (session.compact || message.text === COMPACT)
+        return 'Codex can only compact between turns. Wait for it to finish.';
+      if (session.access !== message.access)
+        return 'Stop Codex before changing access or send with the current access.';
     },
 
     // The bubbles the agent is writing right now.

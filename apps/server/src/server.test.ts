@@ -3595,6 +3595,61 @@ test.each([
   expect(wire).not.toContain('"text":"first prompt"');
 });
 
+test.each(['steer', 'reject-steer'])('Codex follow-ups during work (%s)', async (scenario) => {
+  const cwd = makeRepo(join(home, 'code', scenario));
+  writeFileSync(join(cwd, 'scenario'), scenario);
+  mkdirSync(join(cwd, 'codex-home'));
+  vi.stubEnv('CODEX_HOME', join(cwd, 'codex-home'));
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  await serve([], undefined, withCodex(createCodexTurn(FAKE_CODEX)));
+  const tab = await connect();
+  const thread = await startThread('working', { ...CODEX_START, path: cwd, channelId: (await addChannel(cwd)).id });
+  await tab.open(thread.id);
+  const wire = () =>
+    readFileSync(join(cwd, 'wire.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+  const requests = (name: string) =>
+    wire()
+      .filter((line) => line.method === name)
+      .map((line) => line.params);
+  const image = await uploaded();
+  const file = await sent();
+  expect((await say(thread, '/compact', CODEX_MESSAGE)).status).toBe(409);
+  expect((await say(thread, 'change permissions', { ...CODEX_MESSAGE, access: 'full' })).status).toBe(409);
+  expect((await say(thread, 'send the link', CODEX_MESSAGE)).status).toBe(200);
+  if (scenario === 'reject-steer') {
+    await tab.status(thread.id, 'done');
+    expect(tab.screen(thread.id)).toContainEqual(expect.stringContaining('Could not confirm delivery'));
+    expect(requests('turn/start')).toHaveLength(1);
+    expect(requests('turn/steer')).toHaveLength(1);
+    return;
+  }
+  await vi.waitFor(() => expect(requests('turn/steer')).toHaveLength(1));
+  expect((await say(thread, 'where is it?', { ...CODEX_MESSAGE, effort: 'high' })).status).toBe(200);
+  expect((await say(thread, 'stop checking', { ...CODEX_MESSAGE, images: [image], files: [file] })).status).toBe(200);
+  await tab.status(thread.id, 'done');
+  expect(requests('turn/start')).toHaveLength(1);
+  expect(tab.screen(thread.id)).not.toContainEqual(expect.stringContaining('Could not confirm delivery'));
+  expect(requests('turn/steer')).toMatchObject([
+    {
+      threadId: requests('turn/start')[0].threadId,
+      expectedTurnId: '019fed00-0000-7000-8000-000000000002',
+      input: [{ type: 'text', text: 'send the link' }],
+    },
+    { input: [{ text: 'where is it?' }] },
+    {
+      input: [
+        { text: `stop checking\n\nAttached files:\n- .attachments/${file}` },
+        { type: 'image', url: expect.stringMatching(/^data:image/) },
+      ],
+    },
+  ]);
+});
+
 test('through App Server, a Codex thread sends images, compacts on /compact and shows how full its context is', async () => {
   const cwd = makeRepo(join(home, 'code', 'codex-app-server'));
   writeFileSync(join(cwd, 'scenario'), 'normal');

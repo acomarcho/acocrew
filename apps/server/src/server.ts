@@ -744,8 +744,8 @@ export async function createApp({
     if (agent === 'codex') {
       if (runner.codexClosing()) return c.json({ error: codexClosing.error }, codexClosing.status);
       if (!findThread(thread.id, userId)) return c.json({ error: 'Thread not found.' }, 404);
-      const stopping = runner.codexStopReason(thread.id);
-      if (stopping) return c.json({ error: stopping }, 409);
+      const error = runner.codexSendError(thread.id, message);
+      if (error) return c.json({ error }, 409);
     }
     runner.send(thread.id, message, userId);
     return c.json({ ok: true });
