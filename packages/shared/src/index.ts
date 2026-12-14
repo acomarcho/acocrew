@@ -270,6 +270,7 @@ export type Automation = NewAutomation & { id: string; on: boolean; createdBy: s
 // What the server pushes over the WebSocket. `item` carries the whole item, so getting it twice is harmless.
 // `utcOffset` is how many minutes the server machine's clock is ahead of UTC right now (420 for UTC+7).
 export type ServerEvent =
+  | { type: 'setup'; draftId: string; stage: SetupStage }
   | {
       type: 'hello';
       channels: Channel[];
@@ -381,6 +382,8 @@ export type NewThread = NewMessage & { channelId: string; visibility: Visibility
     | { from: string }
     | { path: string }
   );
+
+export type SetupStage = 'fetch' | 'worktree';
 
 // Where a new thread in a repository can work.
 export type Places = {

@@ -1,6 +1,9 @@
+import { createMemoryHistory } from '@tanstack/react-router';
+import { draftOf, editDraft } from './drafts';
+import { START, useApp } from './store';
 import { MODELS, type Model } from '@acocrew/shared';
-import { expect, test } from 'vite-plus/test';
-import { agentName, fitSettings, nearestEffort, NEW_THREAD, newThreadSettings, sends } from './ui';
+import { expect, test, vi } from 'vite-plus/test';
+import { agentName, fitSettings, nearestEffort, NEW_THREAD, newThreadSettings, sends, startFromDraft } from './ui';
 
 // A key press in a message box, as the browser reports it.
 const press = (key: string, held: { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean } = {}) => ({
@@ -122,4 +125,54 @@ test('what is sent fits the model: a speed it lacks runs at standard, a level it
   expect(fitSettings({ ...NEW_THREAD, serviceTier: 'priority' }, MODELS[0]).serviceTier).toBeNull();
   // A model the browser has not heard of keeps what the thread had: the server knows better.
   expect(fitSettings({ ...picked, serviceTier: 'priority' }, undefined)).toMatchObject({ serviceTier: 'priority' });
+});
+
+test.each(['stay', 'switch threads', 'switch tabs', 'failure'])('slow thread setup when I %s', async (action) => {
+  const history = createMemoryHistory({ initialEntries: ['/c/shop/new/notes'] });
+  const page = new EventTarget();
+  let finish!: (response: Response) => void;
+  const fetch = vi.fn(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  vi.stubGlobal('fetch', fetch);
+  vi.stubGlobal('document', page);
+  const body = {
+    ...NEW_THREAD,
+    channelId: 'shop',
+    visibility: 'private' as const,
+    text: 'make notes',
+    images: [],
+    files: [],
+    from: 'origin/main',
+  };
+  try {
+    editDraft('notes', body);
+    const start = startFromDraft(history, 'notes', body);
+    expect(useApp.getState().setups.notes).toHaveProperty('startedAt');
+    if (action === 'switch threads') {
+      history.push('/c/shop/t/old');
+      history.back();
+      await startFromDraft(history, 'notes', body);
+    }
+    if (action === 'switch tabs') page.dispatchEvent(new Event('visibilitychange'));
+    if (action === 'failure') {
+      finish(Response.json({ error: 'Git failed' }, { status: 500 }));
+      expect(await start).toBeUndefined();
+      expect(useApp.getState().setups.notes).toEqual({ error: 'Git failed' });
+      expect(draftOf('notes').text).toBe(body.text);
+    } else {
+      finish(Response.json({ ...body, id: 'new' }));
+      expect((await start)?.id).toBe(action === 'stay' ? 'new' : undefined);
+      expect(useApp.getState().threads.map((thread) => thread.id)).toContain('new');
+      expect(useApp.getState().setups.notes).toBeUndefined();
+      expect(draftOf('notes').text).toBe('');
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    useApp.setState(START);
+    vi.unstubAllGlobals();
+  }
 });

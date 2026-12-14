@@ -890,10 +890,22 @@ test('a new worktree starts from the newest commit of the remote main branch unl
 
   // Someone else pushes after our copy was made. The new worktree still gets their commit.
   const pushed = commit(hub, 'post.md', 'hello again\n');
-  const res = await post('/api/threads', { channelId: channel.id, text: 'make notes', from: 'origin/main', ...HAIKU });
+  const tab = await connect();
+  const res = await post('/api/threads', {
+    channelId: channel.id,
+    draftId: 'notes',
+    text: 'make notes',
+    from: 'origin/main',
+    ...HAIKU,
+  });
   const thread = (await res.json()) as Thread;
   const branch = `acocrew/${thread.id.slice(0, 8)}`;
   expect(thread.branch).toBe(branch);
+  await tab.until('thread', (e) => e.thread.id === thread.id);
+  expect(tab.events.filter((event) => event.type === 'setup')).toEqual([
+    { type: 'setup', draftId: 'notes', stage: 'fetch' },
+    { type: 'setup', draftId: 'notes', stage: 'worktree' },
+  ]);
   expect(git(thread.path!, 'rev-parse', 'HEAD')).toBe(pushed);
   // A push from the new branch does not aim at the branch it started from.
   expect(git(journal, 'config', '--get-regexp', '^branch\\.').split('\n')).toEqual([

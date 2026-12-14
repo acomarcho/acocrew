@@ -30,6 +30,7 @@ import {
   type NewAutomation,
   type NewMessage,
   type Places,
+  type SetupStage,
   type Thread,
   type Visibility,
 } from '@acocrew/shared';
@@ -455,12 +456,18 @@ export async function createApp({
   type Refusal = { error: string; status: 400 | 500 | 503 };
   const codexClosing = { error: 'The server is shutting down. Try again after it restarts.', status: 503 } as const;
   // `shared`: the people it is shared with from the start.
-  type Starter = { userId: string; visibility: Visibility; automationId?: string; shared?: string[] };
+  type Starter = {
+    userId: string;
+    visibility: Visibility;
+    automationId?: string;
+    shared?: string[];
+    progress?: (stage: SetupStage) => void;
+  };
   async function startThread(
     channel: typeof channels.$inferSelect,
     message: NewMessage,
     pick: Where,
-    { userId, visibility, automationId, shared = [] }: Starter,
+    { userId, visibility, automationId, shared = [], progress }: Starter,
     agent: Thread['agent'] = 'claude',
   ): Promise<Thread | Refusal> {
     if (agent === 'codex' && runner.codexClosing()) return codexClosing;
@@ -481,7 +488,7 @@ export async function createApp({
       if (!existing) {
         if (agent === 'codex') pendingWorktrees.add(place.path);
         try {
-          await addWorktree(channel.path, place.path, place.branch!, from!);
+          await addWorktree(channel.path, place.path, place.branch!, from!, progress);
           if (agent === 'codex' && runner.codexClosing()) {
             if (!worktreeInUse(place.path))
               await removeWorktree(channel.path, place.path, place.branch!).catch(console.error);
@@ -580,7 +587,12 @@ export async function createApp({
     const visibility = readVisibility(body.visibility);
     if (!message || !channel || !visibility)
       return c.json({ error: 'Needs a channel, a message and a full set of settings.' }, 400);
-    const thread = await startCheckedThread(channel, message, body, { userId: c.get('user').id, visibility }, agent);
+    const userId = c.get('user').id;
+    const { draftId } = body;
+    const progress = (stage: SetupStage) => {
+      if (typeof draftId === 'string') hub.toUser(userId, { type: 'setup', draftId, stage });
+    };
+    const thread = await startCheckedThread(channel, message, body, { userId, visibility, progress }, agent);
     return 'error' in thread ? c.json({ error: thread.error }, thread.status) : c.json(thread);
   });
 
