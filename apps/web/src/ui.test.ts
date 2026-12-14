@@ -89,11 +89,11 @@ test('a new Codex thread starts on Codex’s default model and its effort, apart
     model: 'gpt-6.3-astra',
     effort: 'medium',
     serviceTier: null,
-    access: 'ask',
+    access: 'full',
     context: '200k',
     fast: false,
   });
-  const picked = { model: 'gpt-6.2-sol', effort: 'ultra', serviceTier: 'ultrafast', access: 'full' } as const;
+  const picked = { model: 'gpt-6.2-sol', effort: 'ultra', serviceTier: 'ultrafast', access: 'ask' } as const;
   expect(newThreadSettings({ ...codex, codexSettings: picked }, CODEX)).toMatchObject(picked);
   // Only the model picked: the thread starts at that model's own effort.
   expect(newThreadSettings({ ...codex, codexSettings: { model: 'gpt-6.2-sol' } }, CODEX).effort).toBe('low');

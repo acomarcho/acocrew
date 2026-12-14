@@ -593,7 +593,7 @@ export function newThreadSettings(draft: Draft, codexModels: Model[]): Settings 
     model: model?.id ?? '',
     effort: picked.effort ?? model?.defaultEffort ?? 'medium',
     serviceTier: picked.serviceTier ?? null,
-    access: picked.access ?? 'ask',
+    access: picked.access ?? NEW_THREAD.access,
     context: '200k',
     fast: false,
   };
