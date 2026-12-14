@@ -11,6 +11,15 @@ import { nextAt } from './translate.ts';
 // Stands for Codex's own default model: in threads from before models could be picked, and in MCP starts that
 // leave the model out.
 export const CODEX_DEFAULT_MODEL = 'codex-default';
+type CodexInput = { text: string; images: string[] };
+
+function userInput({ text, images }: CodexInput) {
+  return [
+    ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+    ...images.map((url) => ({ type: 'image', url })),
+  ];
+}
+
 export type CodexTurn = (params: {
   cwd: string;
   sessionId: string | null;
@@ -25,6 +34,7 @@ export type CodexTurn = (params: {
   serviceTier: string | null;
   access: Access;
   signal: AbortSignal;
+  onSteerReady?: (steer: (input: CodexInput) => Promise<void>) => void;
   onSession: (id: string | null, pendingRollout?: string) => void;
   onItem: (item: Item, save: boolean) => void;
   onApproval: (item: Item) => Promise<Answer | null>;
@@ -359,6 +369,7 @@ export function createCodexTurn(binary: string): CodexTurn {
     serviceTier,
     access,
     signal,
+    onSteerReady,
     onSession,
     onItem,
     onApproval,
@@ -385,6 +396,8 @@ export function createCodexTurn(binary: string): CodexTurn {
     let threadId: string | undefined;
     let newRollout: string | undefined;
     let turnId: string | undefined;
+    const compact = text === COMPACT && !images.length;
+    const steering = new Set<Promise<Obj>>();
     let sentTurn = false;
     let turnSettled = false;
     let stopped = false;
@@ -401,7 +414,7 @@ export function createCodexTurn(binary: string): CodexTurn {
       clearTimeout(bootTimer);
       clearTimeout(stopTimer);
       settle(stopped ? 'interrupted' : outcome);
-      server.end();
+      if (!steering.size || outcome !== 'completed') server.end();
       answers.clear();
     }
 
@@ -429,6 +442,17 @@ export function createCodexTurn(binary: string): CodexTurn {
       clearTimeout(bootTimer);
       if (stopped) interrupt();
       for (const message of early.splice(0)) hear(message);
+      if (compact || stopped || terminal) return;
+      onSteerReady?.(async (input) => {
+        if (terminal || stopped) throw new Error('The Codex turn ended.');
+        const pending = request('turn/steer', { threadId, expectedTurnId: id, input: userInput(input) });
+        steering.add(pending);
+        try {
+          if ((await pending).turnId !== id) throw new Error('Codex returned a different turn.');
+        } finally {
+          steering.delete(pending);
+        }
+      });
     }
 
     async function approve(id: RpcId, method: string, params: Obj) {
@@ -670,17 +694,13 @@ export function createCodexTurn(binary: string): CodexTurn {
       onSession(threadId, newRollout);
       if (stopped || terminal) return;
       sentTurn = true;
-      const input = [
-        ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
-        ...images.map((url) => ({ type: 'image', url })),
-      ];
       // The model, effort and speed hold for later turns too, so every turn says them.
       const started = await (
-        text === COMPACT && !images.length
+        compact
           ? request('thread/compact/start', { threadId })
           : request('turn/start', {
               threadId,
-              input,
+              input: userInput({ text, images }),
               model,
               effort: effort || null,
               serviceTier,
@@ -699,6 +719,12 @@ export function createCodexTurn(binary: string): CodexTurn {
 
     const outcome = await result;
     signal.removeEventListener('abort', stop);
+    // Completion can arrive before the answer to a steer. Allow a late acknowledgement before closing.
+    if (steering.size && outcome === 'completed') {
+      const timer = setTimeout(server.end, STOP_MS);
+      await Promise.allSettled(steering);
+      clearTimeout(timer);
+    }
     const closed = await server.close();
     // A closed App Server pipe does not prove a command in another process group has stopped.
     if (!closed || (sentTurn && !turnSettled)) {

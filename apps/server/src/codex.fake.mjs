@@ -221,12 +221,19 @@ input.on('line', (line) => {
         }),
       );
     }
+    case 'turn/steer':
+      if (scenario === 'reject-steer')
+        return send(complete('completed'), { id, error: { code: -32600, message: 'No active turn.' } });
+      if (++step === 3) return send(complete('completed'), response(id, { turnId }));
+      return send(response(id, { turnId }));
     case 'turn/start': {
       if (scenario === 'stubborn') return;
       if (scenario === 'reject-start') return send({ id, error: { code: -32602, message: 'Turn rejected.' } });
       // App Server writes native history after it accepts the first input, not at thread/start.
       appendFileSync(join(codexHome, `${threadId}.jsonl`), 'turn\n');
       const ack = response(id, { turn: turn('inProgress') });
+      if ((scenario === 'steer' || scenario === 'reject-steer') && params.input[0].text === 'working')
+        return send(ack, event('item/started', itemEvent(command)));
       if (scenario === 'late-stop-confirmation') return send(ack);
       if (scenario === 'early-stop') return void setTimeout(() => send(ack), 150);
       if (scenario === 'late-approval' || scenario === 'stop-approval') {
