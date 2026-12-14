@@ -1,6 +1,7 @@
 // Database tables. After changing this file, run `pnpm db:generate` to create a migration.
 import type { Access, Agent, Chat, Item, Role, Status, Visibility } from '@acocrew/shared';
-import { index, integer, primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { sql } from 'drizzle-orm';
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 // The four tables below are Better Auth's own (see auth.ts). It reads and writes them by these names.
 // `admin`, `mustChangePassword` and `deleted` are ours.
@@ -168,6 +169,34 @@ export const events = sqliteTable(
     item: text('item', { mode: 'json' }).$type<Item>().notNull(),
   },
   (t) => [index('events_thread').on(t.threadId, t.seq)],
+);
+
+// Maintained by the triggers in 0017. The search index in 0018 is an SQLite FTS5 virtual table.
+export const threadItems = sqliteTable(
+  'thread_items',
+  {
+    firstSeq: integer('first_seq').primaryKey(),
+    threadId: text('thread_id')
+      .notNull()
+      .references(() => threads.id, { onDelete: 'cascade' }),
+    id: text('id').notNull(),
+    seq: integer('seq').notNull(),
+    at: integer('at').notNull(),
+    parent: text('parent'),
+    kind: text('kind').$type<Item['kind']>(),
+    brief: text('brief', { mode: 'json' }).$type<Item>().notNull(),
+    ongoing: integer('ongoing', { mode: 'boolean' }).notNull(),
+  },
+  (t) => [
+    uniqueIndex('thread_items_id').on(t.threadId, t.id),
+    index('thread_items_page').on(t.threadId, t.parent, t.at),
+    index('thread_items_ongoing')
+      .on(t.threadId)
+      .where(sql`ongoing = 1`),
+    index('thread_items_messages')
+      .on(t.threadId, t.firstSeq)
+      .where(sql`kind = 'message'`),
+  ],
 );
 
 // What people wrote to each other in a thread. Kept apart from `events`, which is what Claude and people said

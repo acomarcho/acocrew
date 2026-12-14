@@ -1,12 +1,12 @@
-import type { Item, Page, Seen, Thread, Unread, Visibility } from '@acocrew/shared';
+import type { Agent, Item, Page, Seen, Thread, Unread, Visibility } from '@acocrew/shared';
 import Database from 'better-sqlite3';
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { automations, channels, chats, events, seen, threads } from './schema.ts';
+import { automations, channels, chats, events, seen, threadItems, threads } from './schema.ts';
 
 const MIGRATIONS = fileURLToPath(new URL('../drizzle', import.meta.url));
 
@@ -103,57 +103,110 @@ export const listSeen = (db: Db, userId: string): Seen =>
 
 export const saveItem = (db: Db, threadId: string, item: Item) => db.insert(events).values({ threadId, item }).run();
 
-// Replays the log. An item keeps the place where it first appeared and takes its newest content.
-export function loadItems(db: Db, threadId: string): Item[] {
-  const rows = db.select().from(events).where(eq(events.threadId, threadId)).orderBy(asc(events.seq)).all();
-  const items = new Map<string, Item>();
-  for (const row of rows) items.set(row.item.id, row.item);
-  return [...items.values()];
-}
-
-// The newest content of one item.
+// A finished card's full input and output live only in the log. The index points straight to its last event.
 export const findItem = (db: Db, threadId: string, id: string) =>
   db
     .select({ item: events.item })
-    .from(events)
-    .where(and(eq(events.threadId, threadId), sql`json_extract(${events.item}, '$.id') = ${id}`))
-    .orderBy(desc(events.seq))
+    .from(threadItems)
+    .innerJoin(events, eq(events.seq, threadItems.seq))
+    .where(and(eq(threadItems.threadId, threadId), eq(threadItems.id, id)))
     .get()?.item;
 
-// How many rows a thread opens with, and how many more come each time the reader scrolls near the top.
+const unpack = ({ brief }: { brief: string }): Item => JSON.parse(brief);
+
+export function ongoingItems(db: Db, threadId: string) {
+  return db
+    .all<{ brief: string }>(sql`
+    select brief from thread_items where thread_id = ${threadId} and ongoing = 1 order by first_seq
+  `)
+    .map(unpack);
+}
+
+// Use the message-only index for the first few lines used for naming, or the last ones for read_thread.
+export function titleMessages(db: Db, threadId: string, limit: number) {
+  return db.all<{ by: 'user' | 'claude'; text: string }>(sql`
+    select brief ->> 'by' as "by", brief ->> 'text' as text from thread_items
+    where thread_id = ${threadId} and kind = 'message' and parent is null
+      and brief ->> 'by' != 'codex' and brief ->> 'text' != ''
+    order by first_seq limit ${limit}
+  `);
+}
+
+export function lastMessages(db: Db, threadId: string, limit: number) {
+  return db
+    .all<{ by: 'user' | Agent; text: string }>(sql`
+    select brief ->> 'by' as "by", brief ->> 'text' as text from thread_items
+    where thread_id = ${threadId} and kind = 'message' order by first_seq desc limit ${limit}
+  `)
+    .reverse();
+}
+
+export function pageVersion(db: Db, threadId: string, seen: number) {
+  const last = db.get<{ event: number | null; chat: number | null }>(sql`
+    select (select max(seq) from events where thread_id = ${threadId}) as event,
+           (select max(id) from chats where thread_id = ${threadId}) as chat
+  `)!;
+  return `${last.event}:${last.chat}:${seen}`;
+}
+
 export const PAGE = 100;
 
-// A finished tool card without what went in and out (see `Item`).
-function brief(item: Item): Item {
-  if (item.kind !== 'tool' || !item.done) return item;
-  const { input: _, output: __, ...rest } = item;
-  return rest;
+// Read just one range of top-level rows and follow the parent index for their subagent steps, including
+// steps recorded after the end of the range. Reconnects can supply the start of an already loaded range.
+export function loadPage(db: Db, threadId: string, before = Infinity, start?: number, live: Item[] = []): Page {
+  const roots = sql`thread_id = ${threadId} and parent is null`;
+  // Page by time, keeping rows with equal timestamps together. Live rows count toward the same limit.
+  if (start === undefined) {
+    const times = db.all<{ at: number }>(sql`
+      select at from thread_items where ${roots} and at < ${before} order by at desc limit ${PAGE}
+    `);
+    if (live.length) {
+      times.push(...live.filter((item) => !item.parent));
+      times.sort((a, b) => b.at - a.at);
+    }
+    start = times[PAGE - 1]?.at ?? 0;
+  }
+  const older = start > 0 && db.get(sql`select 1 from thread_items where ${roots} and at < ${start} limit 1`);
+  // CROSS JOIN keeps SQLite looking up each child by parent and each brief by rowid.
+  // Without that loop order SQLite can scan the entire table for one small page.
+  const items = db
+    .all<{ brief: string }>(sql`
+    with recursive page(first_seq, id) as (
+      select first_seq, id from thread_items where ${roots} and at >= ${start} and at < ${before}
+      union all
+      select child.first_seq, child.id from page cross join thread_items child
+        on child.thread_id = ${threadId} and child.parent = page.id
+    )
+    select brief from page cross join thread_items using (first_seq) order by at, first_seq
+  `)
+    .map(unpack);
+  return { items, from: older ? start : null };
 }
 
-// The rows of a thread before `before` (a time), and the steps inside their cards: the last PAGE of them, or all
-// of them from the time `start` on. A step comes after its card, so going through in time order meets the card first.
-export function pageOf(items: Item[], before = Infinity, start?: number): Page {
-  const sorted = items.toSorted((a, b) => a.at - b.at);
-  const rows = sorted.filter((item) => !item.parent && item.at < before);
-  const from = start ?? rows.at(-PAGE)?.at ?? 0;
-  const kept = new Set<string>();
-  const page = sorted.filter((item) => {
-    const keep = item.parent ? kept.has(item.parent) : item.at >= from && item.at < before;
-    if (keep) kept.add(item.id);
-    return keep;
-  });
-  return { items: page.map(brief), from: (rows[0]?.at ?? from) < from ? from : null };
+// Leave room for context above a search match, and include the rows immediately following it.
+// The exclusive upper bound is also the next page's first timestamp, including for a hit in chat.
+export function aroundMessage(db: Db, threadId: string, at: number) {
+  const next = db.get<{ at: number }>(sql`
+    select at from thread_items where thread_id = ${threadId} and parent is null and at > ${at}
+    order by at limit 1 offset 24
+  `);
+  return { ...loadPage(db, threadId, next?.at), until: next?.at ?? null };
 }
 
-// What a thread opens with: its last page (or its rows from `start` on, for a browser that had those already), and
-// what is still going on in it however long ago that started (the to-do list, unfinished tools). The steps that
-// finished inside such a card come with the page the card is on.
-export function opening(items: Item[], start?: number): Page {
-  const { items: page, from } = pageOf(items, Infinity, start);
-  const shown = new Set(page.map((item) => item.id));
-  const going = (item: Item) => item.kind === 'todos' || (item.kind === 'tool' && !item.done);
-  const current = items.filter((item) => going(item) && !shown.has(item.id));
-  return { items: [...current, ...page].sort((a, b) => a.at - b.at), from };
+// Always carry the to-do list and unfinished tools, even if their cards are on an older page.
+// A live version supersedes the last saved one, e.g. a Codex tool after approval.
+export function opening(db: Db, threadId: string, live: Item[] = [], start?: number): Page {
+  const page = loadPage(db, threadId, Infinity, start, live);
+  const ongoing = ongoingItems(db, threadId);
+  if (!live.length && !ongoing.length) return page;
+  const items = new Map(page.items.map((item) => [item.id, item]));
+  for (const item of live) {
+    if (item.parent ? items.has(item.parent) : item.at >= (page.from ?? 0)) items.set(item.id, item);
+  }
+  for (const item of [...ongoing, ...live]) {
+    if (item.kind === 'todos' || (item.kind === 'tool' && !item.done)) items.set(item.id, item);
+  }
+  return { items: [...items.values()].sort((a, b) => a.at - b.at), from: page.from };
 }
 
 export const chatCols = { id: chats.id, at: chats.at, userId: chats.userId, text: chats.text, tagged: chats.tagged };

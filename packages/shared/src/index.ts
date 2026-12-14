@@ -300,7 +300,16 @@ export type ServerEvent =
   // to-do list, unfinished tools). `from` is the time those rows start at, null when they are the whole thread.
   // The rows before come a page at a time (see `Page`). `chatSeen` is the id of the last chat message this person
   // had on screen.
-  | { type: 'items'; threadId: string; items: Item[]; from: number | null; chats: Chat[]; chatSeen: number }
+  | {
+      type: 'items';
+      threadId: string;
+      preview?: boolean;
+      version?: string;
+      items: Item[];
+      from: number | null;
+      chats: Chat[];
+      chatSeen: number;
+    }
   // Someone wrote in a thread's chat. Sent to everyone who sees the thread, wherever they are in the app.
   | { type: 'chat'; threadId: string; chat: Chat }
   // How much chat is new to the person now, for the threads where that changed.
@@ -309,13 +318,31 @@ export type ServerEvent =
   // Words to add to the end of a bubble that Claude is still writing.
   | { type: 'delta'; threadId: string; itemId: string; text: string };
 
+export type SearchHit = { threadId: string; id: string; at: number; by: 'user' | Agent | 'chat'; snippet: string };
+
+// Both the excerpt and its highlights use the same words as the full-text query. Only the last word
+// may be incomplete. Keep accents in the original text even when the query left them out.
+export const SEARCH_WORD = /([\p{L}\p{M}\p{N}]+)/gu;
+export function searchTerms(query: string) {
+  const fold = (word: string) => word.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+  const words = query.slice(0, 200).match(SEARCH_WORD) ?? [];
+  const prefix = fold(words.at(-1) ?? '');
+  const exact = new Set(words.slice(0, -1).map(fold));
+  const matches = (part: string) => {
+    const word = fold(part);
+    return exact.has(word) || (prefix !== '' && word.startsWith(prefix));
+  };
+  return { words, matches };
+}
+
 // The rows of a thread before some time: as many as a thread opens with, and the steps inside them. `from` is like
 // the one in the `items` event.
 export type Page = { items: Item[]; from: number | null };
+export type HistoryPage = Page & { until: number | null };
 
 // What the web app sends over the WebSocket: which thread it is looking at. `from` is set when it opens the thread
-// again (after a reconnect): it wants the rows from that time on, as many as it had.
-export type ClientEvent = { type: 'open'; threadId: string; from?: number };
+// again (after a reconnect). A preview reads the last page without switching the live subscription.
+export type ClientEvent = { type: 'open'; threadId: string; from?: number; preview?: boolean; known?: string };
 
 export type Folder = { name: string; path: string; isRepo: boolean };
 export type FolderList = { path: string; parent: string | null; folders: Folder[] };

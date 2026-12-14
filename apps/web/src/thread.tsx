@@ -4,13 +4,14 @@ import {
   tokens,
   type Answer,
   type Channel,
+  type HistoryPage,
   type Item,
   type Person,
   type Thread,
   type Todo,
 } from '@acocrew/shared';
 import { code } from '@streamdown/code';
-import { Link } from '@tanstack/react-router';
+import { Link, useLocation, useNavigate } from '@tanstack/react-router';
 import {
   Check,
   ChevronLeft,
@@ -29,6 +30,8 @@ import {
 } from 'lucide-react';
 import {
   createContext,
+  memo,
+  useMemo,
   useContext,
   useEffect,
   useEffectEvent,
@@ -40,7 +43,19 @@ import {
   type RefObject,
 } from 'react';
 import { defaultRehypePlugins, Streamdown, type StreamdownProps } from 'streamdown';
-import { byDay, ChatBox, ChatWords, dayLabel, dayOf, follows, timeline, type Entry, type Show } from './chat';
+import {
+  byDay,
+  ChatBox,
+  ChatWords,
+  dayLabel,
+  dayOf,
+  follows,
+  messageHash,
+  messageTarget,
+  timeline,
+  type Entry,
+  type Show,
+} from './chat';
 import { ApprovalPanel, isAsking, QuestionPanel, useQuestions } from './pending';
 import { useCommands } from './commands';
 import { draftOf, editDraft, useDraft } from './drafts';
@@ -52,6 +67,7 @@ import {
   markChatSeen,
   markSeen,
   openThread,
+  request,
   sendMessage,
   stopThread,
   useApp,
@@ -90,7 +106,7 @@ const rehypePlugins = Object.values({
 }) as RehypePlugins;
 const components = { img: ShownFile };
 
-const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format;
 
 // Whether a person wrote this row (or nothing came before). What Claude does next starts under its own name.
 const byUser = (entry?: Entry) => !entry || entry.kind === 'chat' || (entry.kind === 'message' && entry.by === 'user');
@@ -230,7 +246,7 @@ function ToolCard({ tool }: { tool: Tool }) {
 
 // The agent’s tools, answers and errors sit under the same heading.
 // `nested` rows are a subagent's steps inside its card, which has no room for avatars.
-function ItemView({
+const ItemView = memo(function ItemView({
   item,
   lead,
   agent,
@@ -301,7 +317,7 @@ function ItemView({
       {body}
     </Row>
   );
-}
+});
 
 // Something a person wrote to the other people in the thread. It is tinted, so it cannot be taken for a
 // message to Claude.
@@ -407,9 +423,8 @@ function Todos({ agent, todos }: { agent: Thread['agent']; todos: Todo[] }) {
   );
 }
 
-// How many rows a thread shows at first, and how many more each time the reader scrolls near the top. A long
-// thread has thousands, and drawing them all made every update slow. The server sends rows by the same count.
-const PAGE = 100;
+// Keep 100 rows ready in memory, but only mount a screenful of markdown and tools at a time.
+const PAGE = 18;
 
 // The rows of the timeline that show: those from `from` (a time) on. Gives back where they start in `rows`.
 const shownFrom = (rows: Entry[], from: number) => {
@@ -427,7 +442,11 @@ function Rows({
   loadedFrom,
   scroller,
   stick,
+  target,
+  older,
 }: {
+  target: ReturnType<typeof messageTarget>;
+  older: () => Promise<void>;
   agent: Thread['agent'];
   rows: Entry[];
   loadedFrom: number | null;
@@ -436,21 +455,29 @@ function Rows({
 }) {
   const chatNew = useApp((state) => state.chatNew);
   // A time, not a count, so new rows at the bottom do not push rows out at the top.
-  const [from, setFrom] = useState(() => rows.at(-PAGE)?.at ?? 0);
+  const [from, setFrom] = useState(() => {
+    if (!target) return rows.at(-PAGE)?.at ?? 0;
+    const index = shownFrom(rows, target.at) - PAGE;
+    return rows[Math.max(0, index)]?.at ?? 0;
+  });
+  const match = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    match.current?.scrollIntoView({ block: 'start' });
+  }, [target]);
   // While the reader is at the bottom, it is the last PAGE rows again whenever rows come or go (new ones
   // streaming in, a switch of what shows), so the thread does not grow back to thousands of rows.
   const [count, setCount] = useState(rows.length);
   const last = rows.at(-PAGE)?.at ?? 0;
   if (rows.length !== count) {
     setCount(rows.length);
-    if (stick.current && last > from) setFrom(last);
+    if (!target && stick.current && last > from) setFrom(last);
   }
   const start = shownFrom(rows, from);
   const top = useRef<HTMLDivElement>(null);
   // The scroller and how far its view was from the bottom before earlier rows came in, to put it back there.
   const kept = useRef<{ el: HTMLDivElement; gap: number } | null>(null);
   const earlier = useEffectEvent((el: HTMLDivElement) => {
-    if (start === 0) return void loadOlder().catch(() => {});
+    if (start === 0) return void older().catch(() => {});
     kept.current = { el, gap: el.scrollHeight - el.scrollTop };
     setFrom(rows[Math.max(0, start - PAGE)].at);
   });
@@ -460,7 +487,7 @@ function Rows({
     // Watched again after each load, so a short page keeps loading until it fills the screen.
     const watch = new IntersectionObserver(([seen]) => seen.isIntersecting && earlier(el), {
       root: el,
-      rootMargin: '800px 0px 0px 0px',
+      rootMargin: '240px 0px 0px 0px',
     });
     watch.observe(top.current);
     return () => watch.disconnect();
@@ -477,16 +504,149 @@ function Rows({
       {byDay(rows.slice(start)).map((day) => (
         // Keyed by the day, so switching what shows does not redraw a day (and close its open cards).
         <DaySection key={dayOf(day[0].at)} at={day[0].at}>
-          {day.map((row, i) =>
-            row.kind === 'chat' ? (
-              <ChatRow key={`chat-${row.id}`} chat={row} fresh={row.id === chatNew} />
-            ) : (
-              <ItemView key={row.id} item={row} agent={agent} lead={byUser(day[i - 1])} />
-            ),
-          )}
+          {day.map((row, i) => {
+            const key = row.kind === 'chat' ? `chat-${row.id}` : row.id;
+            const content =
+              row.kind === 'chat' ? (
+                <ChatRow key={key} chat={row} fresh={row.id === chatNew} />
+              ) : (
+                <ItemView key={key} item={row} agent={agent} lead={byUser(day[i - 1])} />
+              );
+            if (!target || target.hash !== messageHash(row.at, row.id, row.kind === 'chat')) return content;
+            return (
+              <div
+                key={key}
+                ref={match}
+                id={target.hash}
+                className="scroll-mt-12 bg-primary/10 ring-1 ring-inset ring-primary/30"
+              >
+                {content}
+              </div>
+            );
+          })}
         </DaySection>
       ))}
     </>
+  );
+}
+
+const mergeItems = (before: Item[], after: Item[]) => [
+  ...new Map([...before, ...after].map((item) => [item.id, item])).values(),
+];
+
+// A search can land thousands of rows from the end. Keep that window separate from the live
+// subscription so replies, approvals, and a jump back to the latest never wait for intervening pages.
+function Timeline({
+  thread,
+  items,
+  from,
+  show,
+  target,
+  scroller,
+  stick,
+}: {
+  thread: Thread;
+  items: Item[];
+  from: number | null;
+  show: Show;
+  target: ReturnType<typeof messageTarget>;
+  scroller: RefObject<HTMLDivElement | null>;
+  stick: RefObject<boolean>;
+}) {
+  const chats = useApp((state) => state.chats);
+  const at = target?.at ?? Infinity;
+  const distant = at < (from ?? 0);
+  const [history, setHistory] = useState<HistoryPage>();
+  const [error, setError] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const path = `/api/threads/${thread.id}/items?`;
+  useEffect(() => {
+    if (!distant) return;
+    const controller = new AbortController();
+    request<HistoryPage>(path + 'around=' + at, undefined, controller.signal).then(setHistory, () => {
+      if (!controller.signal.aborted) setError(true);
+    });
+    return () => controller.abort();
+  }, [path, at, distant]);
+
+  const extend = async (direction: 'before' | 'around') => {
+    if (!history || loading) return;
+    setLoading(true);
+    setError(false);
+    const earlier = direction === 'before';
+    try {
+      const next = await request<HistoryPage>(path + direction + '=' + (earlier ? history.from : history.until));
+      setHistory({
+        items: mergeItems(history.items, next.items),
+        from: earlier ? next.from : history.from,
+        until: earlier ? history.until : next.until,
+      });
+    } catch {
+      setError(true);
+    } finally {
+      setLoading(false);
+    }
+  };
+  const until = history?.until ?? Infinity;
+  const gap = until < (from ?? 0);
+  const all = useMemo(() => {
+    if (!history) return items;
+    // Overlapping pages, live changes and expanded tool cards each win over earlier versions.
+    return mergeItems(history.items, items);
+  }, [history, items]);
+  const children = useMemo(() => {
+    const groups = new Map<string, Item[]>();
+    for (const item of all) {
+      if (!item.parent) continue;
+      if (!groups.has(item.parent)) groups.set(item.parent, []);
+      groups.get(item.parent)!.push(item);
+    }
+    return (id: string) => groups.get(id) ?? [];
+  }, [all]);
+
+  if (distant && !history)
+    return <p className="p-4 text-muted-foreground">{error ? 'Could not load message.' : 'Loading message…'}</p>;
+  const loadedFrom = show === 'people' ? null : history ? history.from : from;
+  const rows = timeline(
+    all.filter((item) => !item.parent),
+    chats,
+    show,
+    loadedFrom,
+  ).filter((row) => !gap || row.at < until);
+  return (
+    <ThreadCtx.Provider value={children}>
+      <Rows
+        agent={thread.agent}
+        rows={rows}
+        loadedFrom={loadedFrom}
+        scroller={scroller}
+        stick={stick}
+        target={target}
+        older={history ? () => extend('before') : loadOlder}
+      />
+      {error && (
+        <p role="alert" className="text-center text-sm text-rose-500">
+          Could not load more messages.
+        </p>
+      )}
+      {gap ? (
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => void extend('around')}
+          className="mx-auto my-3 block rounded-md border border-border px-3 py-1.5 text-sm hover:bg-muted"
+        >
+          {loading ? 'Loading…' : 'Show newer messages'}
+        </button>
+      ) : (
+        <>
+          {thread.status === 'working' && show !== 'people' && (
+            <Working agent={thread.agent} lead={byUser(rows.at(-1))} since={thread.since} />
+          )}
+          {show !== 'people' && <ContextBar thread={thread} />}
+        </>
+      )}
+    </ThreadCtx.Provider>
   );
 }
 
@@ -503,7 +663,13 @@ function Reply({
   onSend: () => void;
 }) {
   const codex = thread.agent === 'codex';
-  const commands = useCommands(`thread=${thread.id}`);
+  // Looking up commands can start an agent process in this worktree. Skip threads we just pass through.
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setReady(true), 300);
+    return () => clearTimeout(timer);
+  }, []);
+  const commands = useCommands(ready ? `thread=${thread.id}` : undefined);
   // What this person typed and has not sent yet. Of the settings it holds only what they changed. The rest
   // follows the thread, so a teammate's change shows up here and is not undone by the next reply.
   const draft = useDraft(thread.id);
@@ -519,6 +685,7 @@ function Reply({
             : 'Reply in thread'
       }
       agent={thread.agent}
+      onFocus={() => setReady(true)}
       value={draft}
       onChange={(change) => editDraft(thread.id, change(draftOf(thread.id)))}
       settings={settings}
@@ -552,13 +719,25 @@ const tabVisible = () => !document.hidden;
 export function ThreadView({ thread, channel }: { thread: Thread; channel: Channel }) {
   const { agent } = thread;
   const name = agentName(agent);
-  const items = useApp((state) => state.items);
+  const navigate = useNavigate();
+  const hash = useLocation({ select: (location) => location.hash });
+  const target = useMemo(() => messageTarget(hash), [hash]);
+  const latest = (next: Show = 'all') => {
+    setShow(next);
+    return navigate({
+      to: '/c/$channelId/t/$threadId',
+      params: { channelId: channel.id, threadId: thread.id },
+      replace: true,
+    });
+  };
+  const items = useApp((state) => (state.openId === thread.id ? state.items : null));
   const itemsFrom = useApp((state) => state.itemsFrom);
   const chats = useApp((state) => state.chats);
   const unread = useApp((state) => state.unread[thread.id]);
   const seenAt = useApp((state) => state.seen[thread.id] ?? 0);
   // Which part of the thread shows, and who the message box writes to.
-  const [show, setShow] = useState<Show>('all');
+  const [filter, setShow] = useState<Show>('all');
+  const show = target ? 'all' : filter;
   const [to, setTo] = useState<'claude' | 'people'>('claude');
   // Follow new content only while the reader is at the bottom, so reading further up is not interrupted (see
   // `follows`). `lastTop` also records where our own jumps land, so a jump's scroll event (which can arrive
@@ -567,11 +746,6 @@ export function ThreadView({ thread, channel }: { thread: Thread; channel: Chann
   const lastTop = useRef(0);
   const scroller = useRef<HTMLDivElement>(null);
   const all = items ?? [];
-  // What a subagent did is shown inside its card, not in the main flow.
-  const top = all.filter((item) => !item.parent);
-  // All of the chat is in, so with only the chat showing there is nothing to load.
-  const loadedFrom = show === 'people' ? null : itemsFrom;
-  const rows = timeline(top, chats, show, loadedFrom);
   const todos = all.find((item) => item.kind === 'todos');
   // The first thing Claude is waiting on the user for, wherever it is (a subagent's step counts too).
   const asking = all.find(isAsking);
@@ -580,7 +754,7 @@ export function ThreadView({ thread, channel }: { thread: Thread; channel: Chann
   const active =
     thread.status === 'working' || thread.status === 'waiting' || all.some((i) => i.kind === 'tool' && !i.done);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     openThread(thread.id);
     return closeThread;
   }, [thread.id]);
@@ -588,7 +762,9 @@ export function ThreadView({ thread, channel }: { thread: Thread; channel: Chann
   // Whatever happens in the thread while the person has it in front of them is seen. Said before the screen
   // is drawn, so the thread never shows as new in the list while it is being looked at.
   const visible = useSyncExternalStore(watchTab, tabVisible);
-  const unseen = thread.updatedAt > seenAt;
+  // A search in an older page can leave the entire latest page out of view.
+  const readingHistory = target && (!items || target.at < (itemsFrom ?? 0));
+  const unseen = !readingHistory && thread.updatedAt > seenAt;
   useLayoutEffect(() => {
     if (visible && unseen) markSeen(thread);
   }, [visible, unseen, thread]);
@@ -596,102 +772,131 @@ export function ThreadView({ thread, channel }: { thread: Thread; channel: Chann
   // The same goes for the chat, while it is not filtered away: it is read up to its last message. Not before
   // the store holds this thread's chat (right after a switch it still has the last thread's).
   const lastChat = chats.at(-1)?.id ?? 0;
-  const unseenChat = useApp((state) => state.openId === thread.id && lastChat > state.chatSeen) && show !== 'claude';
+  const unseenChat =
+    useApp((state) => state.openId === thread.id && lastChat > state.chatSeen) && show !== 'claude' && !readingHistory;
   useEffect(() => {
     if (visible && unseenChat) markChatSeen(thread.id, lastChat);
   }, [visible, unseenChat, thread.id, lastChat]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    stick.current = !target;
+  }, [target]);
+
+  useLayoutEffect(() => {
     const el = scroller.current;
-    if (!el || !stick.current) return;
+    if (!el || !stick.current || target) return;
     el.scrollTop = el.scrollHeight;
     lastTop.current = el.scrollTop;
-  }, [items, chats, show, thread.status]);
+  }, [items, chats, show, thread.status, target]);
 
   return (
-    <ThreadCtx.Provider value={(id) => all.filter((item) => item.parent === id)}>
-      <div className="flex h-full min-h-0 flex-col">
-        <header className="flex items-center gap-2 border-b border-border px-3 py-2.5">
-          <Link
-            to="/c/$channelId"
-            params={{ channelId: channel.id }}
-            className="-ml-1 rounded-md p-1.5 text-muted-foreground hover:bg-muted md:hidden"
-            aria-label="Back"
+    <div className="flex h-full min-h-0 flex-col">
+      <header className="flex items-center gap-2 border-b border-border px-3 py-2.5">
+        <Link
+          to="/c/$channelId"
+          params={{ channelId: channel.id }}
+          className="-ml-1 rounded-md p-1.5 text-muted-foreground hover:bg-muted md:hidden"
+          aria-label="Back"
+        >
+          <ChevronLeft size={20} />
+        </Link>
+        <div className="min-w-0 flex-1">
+          <div className="truncate font-semibold">{thread.title}</div>
+          <div className="truncate font-mono text-xs text-muted-foreground">{thread.path ?? channel.path}</div>
+        </div>
+        <ShareButton thread={thread} />
+        {thread.agent !== 'codex' && <McpButton thread={thread} />}
+        <PinButton thread={thread} />
+        <ThreadMenu thread={thread} />
+        <StatusBadge status={thread.status} />
+      </header>
+      <div className="flex items-center justify-between border-b border-border px-3 py-1.5">
+        <Segments
+          value={show}
+          onChange={(value) => {
+            if (target) void latest(value);
+            else setShow(value);
+          }}
+          options={[
+            { id: 'all', name: 'Everything' },
+            { id: 'claude', name },
+            // The chat is not read while it is filtered away, so what is new in it is counted here.
+            { id: 'people', name: 'People', after: <UnreadBadge unread={unread} /> },
+          ]}
+        />
+        {target && (
+          <button
+            type="button"
+            className="text-xs font-medium text-primary hover:underline"
+            onClick={() => void latest()}
           >
-            <ChevronLeft size={20} />
-          </Link>
-          <div className="min-w-0 flex-1">
-            <div className="truncate font-semibold">{thread.title}</div>
-            <div className="truncate font-mono text-xs text-muted-foreground">{thread.path ?? channel.path}</div>
-          </div>
-          <ShareButton thread={thread} />
-          {thread.agent !== 'codex' && <McpButton thread={thread} />}
-          <PinButton thread={thread} />
-          <ThreadMenu thread={thread} />
-          <StatusBadge status={thread.status} />
-        </header>
-        <div className="border-b border-border px-3 py-1.5">
+            Jump to latest
+          </button>
+        )}
+      </div>
+      <div
+        ref={scroller}
+        // A wheel says "up" before the page moves, so a new chunk arriving mid-scroll cannot cancel it.
+        onWheel={(e) => {
+          if (e.deltaY < 0 && e.currentTarget.scrollTop > 0) stick.current = false;
+        }}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          const fromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+          stick.current = follows(stick.current, el.scrollTop, lastTop.current, fromBottom);
+          lastTop.current = el.scrollTop;
+        }}
+        className="min-h-0 flex-1 overflow-y-auto py-3"
+      >
+        {items && (
+          <Timeline
+            key={hash}
+            thread={thread}
+            items={items}
+            from={itemsFrom}
+            show={show}
+            target={target}
+            scroller={scroller}
+            stick={stick}
+          />
+        )}
+      </div>
+      <div className="p-3 pt-0">
+        {todos?.kind === 'todos' && <Todos agent={agent} todos={todos.todos} />}
+        {thread.tasks.length > 0 && (
+          <p className="mb-2 flex items-start gap-1.5 px-1 text-xs text-muted-foreground">
+            <Clock size={13} className="mt-0.5 shrink-0" />
+            <span>
+              {thread.status === 'waiting' ? `${name} is waiting` : 'Running in the background'}:{' '}
+              {thread.tasks.join('; ')}
+            </span>
+          </p>
+        )}
+        {questions && <QuestionPanel flow={questions} />}
+        {asking && !questions && <ApprovalPanel key={asking.id} tool={asking} reply={reply} agent={agent} />}
+        <div className="mb-2">
           <Segments
-            value={show}
-            onChange={setShow}
+            value={to}
+            onChange={setTo}
             options={[
-              { id: 'all', name: 'Everything' },
-              { id: 'claude', name },
-              // The chat is not read while it is filtered away, so what is new in it is counted here.
-              { id: 'people', name: 'People', after: <UnreadBadge unread={unread} /> },
+              { id: 'claude', name: `To ${name}`, after: <Sparkles size={12} /> },
+              { id: 'people', name: 'To people', after: <Users size={12} /> },
             ]}
           />
         </div>
-        <div
-          ref={scroller}
-          // A wheel says "up" before the page moves, so a new chunk arriving mid-scroll cannot cancel it.
-          onWheel={(e) => {
-            if (e.deltaY < 0 && e.currentTarget.scrollTop > 0) stick.current = false;
-          }}
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            const fromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-            stick.current = follows(stick.current, el.scrollTop, lastTop.current, fromBottom);
-            lastTop.current = el.scrollTop;
-          }}
-          className="min-h-0 flex-1 overflow-y-auto py-3"
-        >
-          {items && <Rows agent={agent} rows={rows} loadedFrom={loadedFrom} scroller={scroller} stick={stick} />}
-          {thread.status === 'working' && show !== 'people' && (
-            <Working agent={agent} lead={byUser(rows.at(-1))} since={thread.since} />
-          )}
-          {/* The bar is about the agent, so it goes away with the rest of the agent's side. */}
-          {show !== 'people' && <ContextBar thread={thread} />}
-        </div>
-        <div className="p-3 pt-0">
-          {todos?.kind === 'todos' && <Todos agent={agent} todos={todos.todos} />}
-          {thread.tasks.length > 0 && (
-            <p className="mb-2 flex items-start gap-1.5 px-1 text-xs text-muted-foreground">
-              <Clock size={13} className="mt-0.5 shrink-0" />
-              <span>
-                {thread.status === 'waiting' ? `${name} is waiting` : 'Running in the background'}:{' '}
-                {thread.tasks.join('; ')}
-              </span>
-            </p>
-          )}
-          {questions && <QuestionPanel flow={questions} />}
-          {asking && !questions && <ApprovalPanel key={asking.id} tool={asking} reply={reply} agent={agent} />}
-          <div className="mb-2">
-            <Segments
-              value={to}
-              onChange={setTo}
-              options={[
-                { id: 'claude', name: `To ${name}`, after: <Sparkles size={12} /> },
-                { id: 'people', name: 'To people', after: <Users size={12} /> },
-              ]}
-            />
-          </div>
-          {to === 'people' && <ChatBox thread={thread} />}
-          {to === 'claude' && (
-            <Reply thread={thread} questions={questions} active={active} onSend={() => (stick.current = true)} />
-          )}
-        </div>
+        {to === 'people' && <ChatBox thread={thread} />}
+        {to === 'claude' && (
+          <Reply
+            thread={thread}
+            questions={questions}
+            active={active}
+            onSend={() => {
+              stick.current = true;
+              if (target) void latest();
+            }}
+          />
+        )}
       </div>
-    </ThreadCtx.Provider>
+    </div>
   );
 }

@@ -23,6 +23,7 @@ import {
   openThread,
   orderChannels,
   pinnedOf,
+  prefetchThread,
   reduce,
   START,
   switchGithub,
@@ -355,7 +356,7 @@ test('a tag pops up, unless the person is looking at that thread or it tags some
 const card = (id: string, at: number) =>
   ({ id, kind: 'tool', name: 'Bash', detail: id, done: true, failed: false, at }) as Item;
 // The thread `t` as it opens, with these rows, loaded from the time `from` on.
-const opened = (items: Item[], from: number | null): ServerEvent => ({
+const opened = (items: Item[], from: number | null): Extract<ServerEvent, { type: 'items' }> => ({
   type: 'items',
   threadId: 't',
   items,
@@ -426,6 +427,46 @@ test('the Codex catalog is separate from Claude and an empty catalog disables Co
     await loadCodexModels();
     expect(useApp.getState()).toMatchObject({ models: MODELS, codexModels: [] });
   } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test('a preview paints immediately on open, never replaces another thread, and expires on changes and lost access', () => {
+  vi.stubGlobal('WebSocket', Socket);
+  vi.stubGlobal('location', { origin: 'http://here' });
+  const hangUp = connect(async () => {});
+  try {
+    const ws = Socket.last;
+    const done = thread('done');
+    const hello = { ...HELLO, threads: [done] };
+    ws.says(hello);
+    openThread('other');
+    prefetchThread(thread('working'));
+    expect(ws.sent).toHaveLength(1);
+    prefetchThread(done);
+    expect(JSON.parse(ws.sent.at(-1)!)).toEqual({ type: 'open', threadId: 't', preview: true });
+    const snapshot = { ...opened([card('current', 10)], 10), preview: true, version: 'v1' } as const;
+    ws.says(snapshot);
+    expect(useApp.getState()).toMatchObject({ openId: 'other', items: null });
+    openThread('t');
+    expect(useApp.getState().items).toEqual([card('current', 10)]);
+    expect(JSON.parse(ws.sent.at(-1)!)).toEqual({ type: 'open', threadId: 't', known: 'v1' });
+    closeThread();
+    ws.says({ type: 'thread', thread: thread('working') });
+    openThread('t');
+    expect(useApp.getState().items).toBeNull();
+    ws.says({ type: 'thread', thread: done });
+    ws.says(snapshot);
+    ws.says({ type: 'thread-gone', id: 't' });
+    ws.says({ type: 'thread', thread: done });
+    openThread('t');
+    expect(useApp.getState().items).toBeNull();
+    ws.says(snapshot);
+    ws.says(hello);
+    openThread('t');
+    expect(useApp.getState().items).toBeNull();
+  } finally {
+    hangUp();
     vi.unstubAllGlobals();
   }
 });

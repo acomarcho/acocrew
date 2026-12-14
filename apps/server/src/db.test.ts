@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from 'vite-plus/test';
-import { loadItems, openDb, saveItem } from './db.ts';
+import { findItem, openDb, saveItem } from './db.ts';
 
 const workDir = join(homedir(), 'acocrew-work');
 mkdirSync(workDir, { recursive: true });
@@ -19,13 +19,15 @@ test('a database file keeps writes in a side log that is not flushed on every wr
   expect(db.$client.pragma('synchronous', { simple: true })).toBe(1); // NORMAL
 
   db.$client.pragma('foreign_keys = OFF');
-  const item = { id: 'a', type: 'text', role: 'assistant', text: 'hi' } as never;
+  const item = { id: 'a', at: 1, kind: 'message', by: 'claude', text: 'hi' } as const;
   saveItem(db, 't1', item);
   expect(existsSync(`${file}-wal`)).toBe(true);
   expect(existsSync(`${file}-journal`)).toBe(false);
 
   db.$client.close();
-  expect(loadItems(openDb(file), 't1')).toEqual([item]);
+  const reopened = openDb(file);
+  expect(findItem(reopened, 't1', 'a')).toEqual(item);
+  reopened.$client.close();
   rmSync(dir, { recursive: true });
 });
 

@@ -4,8 +4,9 @@ import { DragDropProvider, KeyboardSensor, PointerSensor } from '@dnd-kit/react'
 import { isSortable, useSortable } from '@dnd-kit/react/sortable';
 import { createFileRoute, Link, Navigate, Outlet, useChildMatches } from '@tanstack/react-router';
 import { Hash, ListChecks, ListFilter, Plus, Trash2, Users, X } from 'lucide-react';
-import { useState } from 'react';
+import { memo, useCallback, useState } from 'react';
 import { draftsIn, useDrafts } from '../drafts';
+import { MessageSearch } from '../search';
 import { needsYou, orderChannels, pinnedOf, setNavOpen, useApp, useMe } from '../store';
 import { AutomationSection } from '../automations';
 import {
@@ -31,7 +32,7 @@ const SENSORS = [
 ];
 
 // One repository in the sidebar. It can be dragged to another place in the list.
-function Repo({ channel, index }: { channel: Channel; index: number }) {
+const Repo = memo(function Repo({ channel, index }: { channel: Channel; index: number }) {
   const threads = useApp((state) => state.threads);
   const seen = useApp((state) => state.seen);
   const unread = useApp((state) => state.unread);
@@ -77,7 +78,7 @@ function Repo({ channel, index }: { channel: Channel; index: number }) {
       )}
     </Link>
   );
-}
+});
 
 // The two things the list can be narrowed by: whose threads, and in which state.
 const WHOSE = [
@@ -106,6 +107,13 @@ function Inbox() {
   // The threads ticked to be deleted, while picking them. Null the rest of the time. Another repository starts
   // without any.
   const [picked, setPicked] = useState<Set<string> | null>(null);
+  const pick = useCallback((id: string) => {
+    setPicked((old) => {
+      const next = new Set(old);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  }, []);
   const [pickedIn, setPickedIn] = useState(channelId);
   const [asking, setAsking] = useState(false);
   if (pickedIn !== channelId) {
@@ -130,12 +138,6 @@ function Inbox() {
   // Only this person's own can be deleted, and only what the list still shows is.
   const mine = rows.filter((t) => t.createdBy === me.id);
   const chosen = rows.filter((t) => picked?.has(t.id));
-  const pick = (id: string) =>
-    setPicked((old) => {
-      const next = new Set(old);
-      if (!next.delete(id)) next.add(id);
-      return next;
-    });
   const row = (t: Thread) => <ThreadRow key={t.id} thread={t} picked={picked?.has(t.id)} onPick={pick} />;
 
   return (
@@ -202,6 +204,7 @@ function Inbox() {
               <div className="truncate font-bold">#{channel.name}</div>
               <div className="truncate font-mono text-xs text-muted-foreground">{channel.path}</div>
             </div>
+            <MessageSearch key={channel.id} channel={channel} />
             {mine.length > 0 && (
               <button
                 type="button"
